@@ -990,7 +990,10 @@ run_opencore_logs_only() {
         local root="$1"
         local tag="$2"
         local lf fsize dst
-        for lf in "$root"/opencore-*.txt(N) "$root"/Lilu_*.txt(N); do
+        for lf in \
+            "$root"/opencore-*.txt(N) "$root"/EFI/opencore-*.txt(N) "$root"/EFI/OC/opencore-*.txt(N) \
+            "$root"/Lilu_*.txt(N) "$root"/EFI/Lilu_*.txt(N) "$root"/EFI/OC/Lilu_*.txt(N)
+        do
             [[ -f "$lf" && ! -L "$lf" && -r "$lf" ]] || continue
             fsize="$(/usr/bin/stat -f%z "$lf" 2>/dev/null || echo 0)"
             [[ "$fsize" == <-> && $fsize -le $max_bytes ]] || continue
@@ -1527,7 +1530,7 @@ capture_interactive_screenshots() {
         if [[ $NON_INTERACTIVE -eq 1 ]]; then
             break
         fi
-        if ! ui_ask_yes_no "BridgePatcher Diagnostics - Screenshots" "Take another window or region screenshot?" "Take Another" "Done"; then
+        if ! ui_ask_yes_no "PatchCraft Diagnostics - Screenshots" "Take another window or region screenshot?" "Take Another" "Done"; then
             break
         fi
     done
@@ -1590,7 +1593,7 @@ collect_screenshots() {
 
 Note: On macOS 10.15+, macOS may ask for Screen Recording permission for Terminal so other app windows appear. If only your wallpaper is captured, grant Terminal access in System Settings > Privacy & Security, or choose Attach existing photo."
             local picked
-            picked="$(ui_choose_from_list "BridgePatcher Diagnostics - Screenshots" "$prompt_text" "${choices[@]}")"
+            picked="$(ui_choose_from_list "PatchCraft Diagnostics - Screenshots" "$prompt_text" "${choices[@]}")"
             case "$picked" in
                 "Capture full screen (all displays)") effective_mode="full" ;;
                 "Select specific window or region") effective_mode="interactive" ;;
@@ -1605,7 +1608,7 @@ Note: On macOS 10.15+, macOS may ask for Screen Recording permission for Termina
             info_lines+=("Capture mode: full screen (all displays)")
             capture_fullscreen_displays
             if [[ $NON_INTERACTIVE -eq 0 ]]; then
-                if ui_ask_yes_no "BridgePatcher Diagnostics - Attach Photos" "Also attach an existing screenshot or phone photo (e.g. boot/panic screen)?" "Attach File(s)" "No"; then
+                if ui_ask_yes_no "PatchCraft Diagnostics - Attach Photos" "Also attach an existing screenshot or phone photo (e.g. boot/panic screen)?" "Attach File(s)" "No"; then
                     local extra_paths p
                     extra_paths="$(ui_pick_files "Select screenshots or photos to include:")"
                     while IFS= read -r p; do
@@ -1618,7 +1621,7 @@ Note: On macOS 10.15+, macOS may ask for Screen Recording permission for Termina
             info_lines+=("Capture mode: interactive selection/window")
             capture_interactive_screenshots
             if [[ $NON_INTERACTIVE -eq 0 ]]; then
-                if ui_ask_yes_no "BridgePatcher Diagnostics - Attach Photos" "Also attach an existing screenshot or phone photo (e.g. boot/panic screen)?" "Attach File(s)" "No"; then
+                if ui_ask_yes_no "PatchCraft Diagnostics - Attach Photos" "Also attach an existing screenshot or phone photo (e.g. boot/panic screen)?" "Attach File(s)" "No"; then
                     local extra_paths p
                     extra_paths="$(ui_pick_files "Select screenshots or photos to include:")"
                     while IFS= read -r p; do
@@ -2024,7 +2027,7 @@ copy_settings_plist() {
 }
 
 collect_patcher_state() {
-    log_msg "Collecting BridgePatcher state, root patch manifest, KDKs, and patcher logs..."
+    log_msg "Collecting patcher state, root patch manifest, KDKs, and patcher logs..."
     /bin/mkdir -p "$STAGE_DIR/patcher/logs"
 
     local manifest_info manifest_path
@@ -2805,7 +2808,7 @@ generate_summary_and_manifest() {
         print -r -- ""
         print -r -- "- Real Mac Model: \`$real_model\` (Reported SMBIOS: \`$reported_model\`, Build Model: \`$build_model\`)"
         print -r -- "- macOS: \`$os_ver ($os_build)\` / XNU \`$xnu_rel\`"
-        print -r -- "- Booted OpenCore: \`$oc_nvram\` | Booted BridgePatcher: \`$patcher_nvram\`"
+        print -r -- "- Booted OpenCore: \`$oc_nvram\` | Booted Patcher: \`$patcher_nvram\`"
         print -r -- "- Root Patch Status: \`$root_patch_ver\`"
         print -r -- "- SIP: $sip_line"
         print -r -- "- Authenticated Root: $auth_root_line"
@@ -2834,7 +2837,7 @@ generate_summary_and_manifest() {
         print -r -- ""
         print -r -- "- Hardware specs & sanitized IORegistry XML: \`hardware/\`"
         print -r -- "- OS, security, NVRAM, disks, kexts, dmesg: \`system/\`"
-        print -r -- "- BridgePatcher state, root patch manifest, settings, logs ($APP_LOG_COUNT): \`patcher/\`"
+        print -r -- "- Patcher state, root patch manifest, settings, logs ($APP_LOG_COUNT): \`patcher/\`"
         print -r -- "- Sanitized EFI configs ($EFI_COUNT) & OpenCore/Lilu logs ($OC_LOG_COUNT): \`efi/\`"
         print -r -- "- Kernel panics & crash reports ($PANIC_COUNT), /var/log ($VAR_LOG_COUNT): \`logs/\`"
         print -r -- "- Unified logs (filtered + full plain text): \`logs/unified_filtered/\`, \`logs/unified_full/\`"
@@ -2868,7 +2871,7 @@ generate_summary_and_manifest() {
         print -r -- "\`\`\`"
         print -r -- "Model: $real_model (SMBIOS: $reported_model, Build: $build_model)"
         print -r -- "macOS: $os_ver ($os_build) | XNU $xnu_rel"
-        print -r -- "Booted OC / BridgePatcher: $oc_nvram / $patcher_nvram"
+        print -r -- "Booted OC / Patcher: $oc_nvram / $patcher_nvram"
         print -r -- "Root Patches: $root_patch_ver"
         print -r -- "SIP: $sip_line | AuthRoot: $auth_root_line"
         print -r -- "Find My Mac: $FIND_MY_STATUS | Activation Lock: $ACTIVATION_LOCK_STATUS"
@@ -2978,7 +2981,10 @@ package_archives() {
     local single_zip="$OUT_DIR/${BUNDLE_NAME}.zip"
 
     /bin/rm -f "$single_zip"
-    (cd "$WORK_DIR" && /usr/bin/zip -rq "$single_zip" "$BUNDLE_NAME")
+    if ! (cd "$WORK_DIR" && /usr/bin/zip -rq "$single_zip" "$BUNDLE_NAME") || [[ ! -f "$single_zip" ]]; then
+        log_warn "Failed to create zip archive at: $single_zip (check folder permissions and free disk space)"
+        exit 1
+    fi
 
     if [[ $SPLIT_MB -le 0 ]]; then
         OUTPUT_ARCHIVES+=("$single_zip")
@@ -3278,12 +3284,18 @@ main() {
     if [[ $REVEAL_OUTPUT -eq 1 && $HAS_GUI -eq 1 && ${#OUTPUT_ARCHIVES[@]} -gt 0 ]]; then
         /usr/bin/open --reveal "${OUTPUT_ARCHIVES[1]}" 2>/dev/null || true
         if [[ $USE_DIALOGS -eq 1 ]]; then
+            local privacy_note
+            if [[ $REDACT_IDENTIFIERS -eq 1 ]]; then
+                privacy_note="Hardware identifiers and personal data (serial numbers, MLB, ROM, UUIDs, MAC addresses, Wi-Fi SSIDs, emails, usernames) were automatically redacted."
+            else
+                privacy_note="Personal identifiers (MAC addresses, Wi-Fi SSIDs, emails, usernames) were automatically redacted. Serial numbers, MLB, ROM and UUIDs are included, so share the bundle privately."
+            fi
             local done_msg="Diagnostic collection complete.
 
 Saved to:
 ${OUTPUT_ARCHIVES[1]}
 
-Personal identifiers (MAC addresses, Wi-Fi SSIDs, emails, usernames) were automatically redacted. Serial numbers, MLB, ROM and UUIDs are included, so share the bundle privately. Attach the generated .zip file(s) to your GitHub issue."
+${privacy_note} Attach the generated .zip file(s) to your GitHub issue."
             /usr/bin/osascript - "$done_msg" <<'APPLESCRIPT' >/dev/null 2>&1 || true
 on run argv
     activate

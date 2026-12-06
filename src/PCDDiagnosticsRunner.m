@@ -18,6 +18,7 @@ static const unsigned long long kPCDMaxOpenCoreLogBytes = 10ULL * 1024ULL * 1024
         _attachments = @[];
         _elevate = YES;
         _skipUnifiedLog = NO;
+        _singleArchive = NO;
         _redactIdentifiers = NO;
     }
     return self;
@@ -191,9 +192,8 @@ static const unsigned long long kPCDMaxOpenCoreLogBytes = 10ULL * 1024ULL * 1024
     task.launchPath = @"/usr/sbin/diskutil";
     task.arguments = arguments;
     NSPipe *outPipe = [NSPipe pipe];
-    NSPipe *errPipe = [NSPipe pipe];
     task.standardOutput = outPipe;
-    task.standardError = errPipe;
+    task.standardError = [NSFileHandle fileHandleWithNullDevice];
 
     @try {
         [task launch];
@@ -937,17 +937,30 @@ static const unsigned long long kPCDMaxOpenCoreLogBytes = 10ULL * 1024ULL * 1024
     }
     [fh seekToFileOffset:*offset];
     NSData *chunk = [fh readDataToEndOfFile];
-    unsigned long long newOffset = fh.offsetInFile;
     [fh closeFile];
 
     if (chunk.length == 0) {
         return 0;
     }
-    *offset = newOffset;
 
-    NSString *text = [[NSString alloc] initWithData:chunk encoding:NSUTF8StringEncoding];
+    // Only consume up to the last newline so partial writes never split a line in half.
+    const unsigned char *bytes = (const unsigned char *)chunk.bytes;
+    NSUInteger consumeLen = 0;
+    for (NSUInteger i = chunk.length; i > 0; i--) {
+        if (bytes[i - 1] == '\n' || bytes[i - 1] == '\r') {
+            consumeLen = i;
+            break;
+        }
+    }
+    if (consumeLen == 0) {
+        return 0;
+    }
+    *offset += (unsigned long long)consumeLen;
+
+    NSData *completeChunk = [chunk subdataWithRange:NSMakeRange(0, consumeLen)];
+    NSString *text = [[NSString alloc] initWithData:completeChunk encoding:NSUTF8StringEncoding];
     if (!text) {
-        text = [[NSString alloc] initWithData:chunk encoding:NSISOLatin1StringEncoding] ?: @"";
+        text = [[NSString alloc] initWithData:completeChunk encoding:NSISOLatin1StringEncoding] ?: @"";
     }
     NSUInteger count = 0;
     for (NSString *raw in [text componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
@@ -985,42 +998,49 @@ static const unsigned long long kPCDMaxOpenCoreLogBytes = 10ULL * 1024ULL * 1024
             continue;
         }
 
-        NSArray<NSString *> *volFiles = [fm contentsOfDirectoryAtPath:volPath error:nil];
-        if (!volFiles) {
-            continue;
-        }
         NSCharacterSet *invalidChars = [[NSCharacterSet characterSetWithCharactersInString:@"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-"] invertedSet];
         NSString *volTag = [[volName componentsSeparatedByCharactersInSet:invalidChars] componentsJoinedByString:@"_"];
         if (volTag.length == 0) {
             volTag = @"efi";
         }
 
-        for (NSString *fname in [volFiles sortedArrayUsingSelector:@selector(compare:)]) {
-            BOOL matches = ([fname hasPrefix:@"opencore-"] || [fname hasPrefix:@"Lilu_"]) && [fname hasSuffix:@".txt"];
-            if (!matches) {
+        NSArray<NSString *> *searchDirs = @[
+            volPath,
+            [volPath stringByAppendingPathComponent:@"EFI"],
+            ocDir,
+        ];
+        for (NSString *searchDir in searchDirs) {
+            NSArray<NSString *> *volFiles = [fm contentsOfDirectoryAtPath:searchDir error:nil];
+            if (!volFiles) {
                 continue;
             }
-            NSString *src = [volPath stringByAppendingPathComponent:fname];
-            struct stat st;
-            if (lstat(src.fileSystemRepresentation, &st) != 0 || !S_ISREG(st.st_mode)) {
-                continue;
-            }
-            if (st.st_size <= 0 || (unsigned long long)st.st_size > kPCDMaxOpenCoreLogBytes) {
-                continue;
-            }
-
-            [fm createDirectoryAtPath:destDir withIntermediateDirectories:YES attributes:nil error:nil];
-            NSString *dst = [destDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@_%@", volTag, fname]];
-            struct stat dstSt;
-            if (lstat(dst.fileSystemRepresentation, &dstSt) == 0 && S_ISREG(dstSt.st_mode)) {
-                if (dstSt.st_size == st.st_size && dstSt.st_mtime == st.st_mtime) {
+            for (NSString *fname in [volFiles sortedArrayUsingSelector:@selector(compare:)]) {
+                BOOL matches = ([fname hasPrefix:@"opencore-"] || [fname hasPrefix:@"Lilu_"]) && [fname hasSuffix:@".txt"];
+                if (!matches) {
                     continue;
                 }
-                [fm removeItemAtPath:dst error:nil];
-            }
-            if ([fm copyItemAtPath:src toPath:dst error:nil]) {
-                chmod(dst.fileSystemRepresentation, 0644);
-                [copied addObject:dst];
+                NSString *src = [searchDir stringByAppendingPathComponent:fname];
+                struct stat st;
+                if (lstat(src.fileSystemRepresentation, &st) != 0 || !S_ISREG(st.st_mode)) {
+                    continue;
+                }
+                if (st.st_size <= 0 || (unsigned long long)st.st_size > kPCDMaxOpenCoreLogBytes) {
+                    continue;
+                }
+
+                [fm createDirectoryAtPath:destDir withIntermediateDirectories:YES attributes:nil error:nil];
+                NSString *dst = [destDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@_%@", volTag, fname]];
+                struct stat dstSt;
+                if (lstat(dst.fileSystemRepresentation, &dstSt) == 0 && S_ISREG(dstSt.st_mode)) {
+                    if (dstSt.st_size == st.st_size && dstSt.st_mtime == st.st_mtime) {
+                        continue;
+                    }
+                    [fm removeItemAtPath:dst error:nil];
+                }
+                if ([fm copyItemAtPath:src toPath:dst error:nil]) {
+                    chmod(dst.fileSystemRepresentation, 0644);
+                    [copied addObject:dst];
+                }
             }
         }
     }
@@ -1247,6 +1267,7 @@ static const unsigned long long kPCDMaxOpenCoreLogBytes = 10ULL * 1024ULL * 1024
         optDict[@"screenshot_mode"] = @"none";
         optDict[@"no_reveal"] = @YES;
         optDict[@"no_unified_log"] = @(options.skipUnifiedLog);
+        optDict[@"no_split"] = @(options.singleArchive);
         optDict[@"redact_identifiers"] = @(options.redactIdentifiers);
         optDict[@"caller_user"] = NSUserName() ?: @"";
         optDict[@"caller_home"] = NSHomeDirectory() ?: @"";

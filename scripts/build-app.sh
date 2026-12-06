@@ -6,10 +6,14 @@ REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 DIST_DIR="$REPO_DIR/dist"
 BUILD_DIR="$REPO_DIR/build"
 
-VERSION="${VERSION:-1.1.1}"
-BUILD_NUM="${BUILD_NUM:-3}"
-SIGN_ID="-"
+VERSION="${VERSION:-1.2.0}"
+BUILD_NUM="${BUILD_NUM:-4}"
+SIGN_ID="${PATCHCRAFT_SIGN_IDENTITY:-}"
+RELEASE_MODE=0
+DO_NOTARIZE=0
+NOTARY_PROFILE="${NOTARY_KEYCHAIN_PROFILE:-AppSign}"
 MAKE_ZIP=0
+MAKE_DMG=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -25,12 +29,31 @@ while [ $# -gt 0 ]; do
       SIGN_ID="${2:--}"
       shift 2
       ;;
+    --release)
+      RELEASE_MODE=1
+      shift
+      ;;
+    --notarize)
+      DO_NOTARIZE=1
+      RELEASE_MODE=1
+      shift
+      ;;
+    --notary-profile)
+      NOTARY_PROFILE="${2:-$NOTARY_PROFILE}"
+      DO_NOTARIZE=1
+      RELEASE_MODE=1
+      shift 2
+      ;;
     --zip)
       MAKE_ZIP=1
       shift
       ;;
+    --dmg)
+      MAKE_DMG=1
+      shift
+      ;;
     -h|--help)
-      echo "Usage: ./scripts/build-app.sh [--version X.Y.Z] [--build N] [--sign IDENTITY] [--zip]"
+      echo "Usage: ./scripts/build-app.sh [--version X.Y.Z] [--build N] [--sign IDENTITY] [--release] [--notarize] [--notary-profile NAME] [--zip] [--dmg]"
       exit 0
       ;;
     *)
@@ -43,16 +66,47 @@ done
 APP_NAME="PatchCraft Diagnostics"
 BIN_NAME="PatchCraftDiagnostics"
 APP_BUNDLE="$DIST_DIR/${APP_NAME}.app"
+SDK_PATH="$(xcrun --show-sdk-path)"
+
+# Resolve signing identity
+SIGN_ARGS=(--force)
+if [ -z "$SIGN_ID" ]; then
+  if [ "$RELEASE_MODE" -eq 1 ]; then
+    DEV_ID="$( (security find-identity -v -p codesigning 2>/dev/null || true) | awk -F'"' '/Developer ID Application:/ {print $2; exit}' )"
+    if [ -n "$DEV_ID" ]; then
+      SIGN_ID="$DEV_ID"
+      SIGN_ARGS+=(--options runtime --timestamp)
+    else
+      SIGN_ID="-"
+    fi
+  else
+    SIGN_ID="-"
+  fi
+elif [[ "$SIGN_ID" == "Developer ID Application:"* ]]; then
+  SIGN_ARGS+=(--options runtime --timestamp)
+fi
+
+if [ "$DO_NOTARIZE" -eq 1 ] && [[ "$SIGN_ID" != "Developer ID Application:"* ]]; then
+  echo "Error: Notarization requires a 'Developer ID Application' signing identity (found: $SIGN_ID)." >&2
+  exit 1
+fi
+
+notarize_file() {
+  local file_path="$1"
+  local label="$2"
+  echo "Submitting $label to Apple notarization service (profile: $NOTARY_PROFILE)..."
+  xcrun notarytool submit "$file_path" --keychain-profile "$NOTARY_PROFILE" --wait
+}
 
 rm -rf "$BUILD_DIR" "$APP_BUNDLE"
 mkdir -p "$BUILD_DIR" "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 
-SDK_PATH="$(xcrun --show-sdk-path)"
 SRCS=(
   "$REPO_DIR/src/main.m"
   "$REPO_DIR/src/PCDDiagnosticsRunner.m"
   "$REPO_DIR/src/PCDMainWindowController.m"
 )
+
 COMMON_FLAGS=(
   -fobjc-arc
   -O2
@@ -79,7 +133,7 @@ lipo -create \
 chmod 755 "$APP_BUNDLE/Contents/MacOS/$BIN_NAME"
 
 echo "Generating AppIcon.icns..."
-clang -fobjc-arc -O2 -isysroot "$SDK_PATH" -framework Cocoa \
+clang -fobjc-arc -O2 -Wall -Wextra -Werror -isysroot "$SDK_PATH" -framework Cocoa \
   "$REPO_DIR/scripts/gen_icon.m" -o "$BUILD_DIR/gen_icon"
 "$BUILD_DIR/gen_icon" "$BUILD_DIR/AppIcon.iconset"
 iconutil -c icns "$BUILD_DIR/AppIcon.iconset" -o "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
@@ -87,31 +141,80 @@ iconutil -c icns "$BUILD_DIR/AppIcon.iconset" -o "$APP_BUNDLE/Contents/Resources
 echo "Assembling app resources..."
 sed -e "s/__VERSION__/$VERSION/g" -e "s/__BUILD__/$BUILD_NUM/g" \
   "$REPO_DIR/resources/Info.plist" > "$APP_BUNDLE/Contents/Info.plist"
-cp "$REPO_DIR/collector/Collect-PatchCraft-Diagnostics.command" \
+chmod 644 "$APP_BUNDLE/Contents/Info.plist"
+install -m 0755 "$REPO_DIR/collector/Collect-PatchCraft-Diagnostics.command" \
   "$APP_BUNDLE/Contents/Resources/Collect-PatchCraft-Diagnostics.command"
-chmod 755 "$APP_BUNDLE/Contents/Resources/Collect-PatchCraft-Diagnostics.command"
-cp "$REPO_DIR/tools/triage_bundle.py" \
+install -m 0755 "$REPO_DIR/tools/triage_bundle.py" \
   "$APP_BUNDLE/Contents/Resources/triage_bundle.py"
-chmod 755 "$APP_BUNDLE/Contents/Resources/triage_bundle.py"
-cp "$REPO_DIR/LICENSE" "$APP_BUNDLE/Contents/Resources/LICENSE"
-cp "$REPO_DIR/THIRD-PARTY-NOTICES.txt" "$APP_BUNDLE/Contents/Resources/THIRD-PARTY-NOTICES.txt"
+install -m 0644 "$REPO_DIR/LICENSE" "$APP_BUNDLE/Contents/Resources/LICENSE"
+install -m 0644 "$REPO_DIR/THIRD-PARTY-NOTICES.txt" "$APP_BUNDLE/Contents/Resources/THIRD-PARTY-NOTICES.txt"
+
+# Strip any Finder/quarantine extended attributes before signing
+xattr -cr "$APP_BUNDLE"
 
 echo "Code signing ($SIGN_ID)..."
-if [ "$SIGN_ID" = "-" ]; then
-  codesign --force --deep --sign - "$APP_BUNDLE"
-else
-  codesign --force --deep --options runtime --timestamp --sign "$SIGN_ID" "$APP_BUNDLE"
-fi
+codesign "${SIGN_ARGS[@]}" --sign "$SIGN_ID" "$APP_BUNDLE"
 
 echo "Verifying Universal2 architectures and signature..."
 lipo -archs "$APP_BUNDLE/Contents/MacOS/$BIN_NAME"
-codesign --verify --deep --strict "$APP_BUNDLE"
+codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
 
+if [ "$DO_NOTARIZE" -eq 1 ]; then
+  NOTARY_ZIP="$BUILD_DIR/PatchCraftDiagnostics-notary.zip"
+  rm -f "$NOTARY_ZIP"
+  ditto -c -k --sequesterRsrc --keepParent "$APP_BUNDLE" "$NOTARY_ZIP"
+  notarize_file "$NOTARY_ZIP" "${APP_NAME}.app"
+  xcrun stapler staple "$APP_BUNDLE"
+  xcrun stapler validate "$APP_BUNDLE"
+  spctl -a -vvv -t exec "$APP_BUNDLE"
+fi
+
+ARTIFACTS=()
 if [ "$MAKE_ZIP" -eq 1 ]; then
   ZIP_PATH="$DIST_DIR/PatchCraft-Diagnostics-${VERSION}-universal2.zip"
   rm -f "$ZIP_PATH"
   ditto -c -k --sequesterRsrc --keepParent "$APP_BUNDLE" "$ZIP_PATH"
+  ARTIFACTS+=("$(basename "$ZIP_PATH")")
   echo "Created $ZIP_PATH"
+fi
+
+if [ "$MAKE_DMG" -eq 1 ]; then
+  DMG_NAME="PatchCraft-Diagnostics-${VERSION}-universal2.dmg"
+  DMG_PATH="$DIST_DIR/$DMG_NAME"
+  DMG_STAGE="$BUILD_DIR/dmg_stage"
+  rm -rf "$DMG_STAGE" "$DMG_PATH"
+  mkdir -p "$DMG_STAGE"
+  ditto "$APP_BUNDLE" "$DMG_STAGE/${APP_NAME}.app"
+  ln -s /Applications "$DMG_STAGE/Applications"
+  hdiutil create \
+    -volname "$APP_NAME" \
+    -srcfolder "$DMG_STAGE" \
+    -ov \
+    -format UDZO \
+    "$DMG_PATH"
+  if [[ "$SIGN_ID" == "Developer ID Application:"* ]]; then
+    codesign --force --sign "$SIGN_ID" --timestamp "$DMG_PATH"
+    codesign --verify --verbose=2 "$DMG_PATH"
+  fi
+  if [ "$DO_NOTARIZE" -eq 1 ]; then
+    notarize_file "$DMG_PATH" "$DMG_NAME"
+    xcrun stapler staple "$DMG_PATH"
+    xcrun stapler validate "$DMG_PATH"
+    spctl -a -vvv -t open --context context:primary-signature "$DMG_PATH"
+  fi
+  ARTIFACTS+=("$DMG_NAME")
+  echo "Created $DMG_PATH"
+fi
+
+if [ "${#ARTIFACTS[@]}" -gt 0 ]; then
+  install -m 0755 "$REPO_DIR/collector/Collect-PatchCraft-Diagnostics.command" \
+    "$DIST_DIR/Collect-PatchCraft-Diagnostics.command"
+  ARTIFACTS+=("Collect-PatchCraft-Diagnostics.command")
+  (
+    cd "$DIST_DIR"
+    shasum -a 256 "${ARTIFACTS[@]}" > SHA256SUMS.txt
+    cat SHA256SUMS.txt
+  )
 fi
 
 echo "Built: $APP_BUNDLE (v${VERSION} build ${BUILD_NUM})"

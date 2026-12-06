@@ -26,6 +26,8 @@
     <string>public.app-category.utilities</string>
     <key>LSMinimumSystemVersion</key>
     <string>10.13</string>
+    <key>NSHumanReadableCopyright</key>
+    <string>Copyright © 2026 Daniel Cook (cook0001). All rights reserved.</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSPrincipalClass</key>

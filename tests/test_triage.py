@@ -33,12 +33,14 @@ class DiagnosticsEndToEndTests(unittest.TestCase):
                     str(out_dir),
                 ]
                 if redact:
-                    cmd.append("--redact-identifiers")
+                    cmd.extend(["--redact-identifiers", "--no-split"])
                 run = subprocess.run(cmd, capture_output=True, text=True, check=False)
                 self.assertEqual(run.returncode, 0, msg=run.stdout + "\n" + run.stderr)
 
                 zips = sorted(out_dir.glob("patchcraft-diag-*.zip"))
                 self.assertGreaterEqual(len(zips), 1)
+                if redact:
+                    self.assertEqual(len(zips), 1)
                 bundle_zip = zips[0]
 
                 t_json = subprocess.run(

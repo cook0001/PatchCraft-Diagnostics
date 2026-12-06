@@ -1655,7 +1655,7 @@ def render_text_report(report: dict[str, Any]) -> str:
         lines.append(f"  CPU/RAM: {hw['cpu']} | {hw.get('memory', '?')}")
 
     lines.append("")
-    lines.append("BridgePatcher & Boot Security:")
+    lines.append("Patcher & Boot Security:")
     patcher_ver = (
         host.get("patcher_nvram_version")
         or host.get("bridgepatcher_nvram_version")
@@ -1763,7 +1763,7 @@ def render_text_report(report: dict[str, Any]) -> str:
     signals = report.get("signals", {})
     if signals.get("patcher_errors"):
         lines.append("")
-        lines.append(f"BridgePatcher Log Errors ({len(signals['patcher_errors'])}):")
+        lines.append(f"Patcher Log Errors ({len(signals['patcher_errors'])}):")
         for sig in signals["patcher_errors"][:15]:
             lines.append(f"  - {sig}")
 
@@ -1906,7 +1906,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         "--usb-out",
         type=str,
         default=None,
-        help="Write a draft BridgePatcher USB map plist extracted from captured USB IORegistry XML.",
+        help="Write a draft OpenCore USB map plist extracted from captured USB IORegistry XML.",
     )
     parser.add_argument(
         "--check-redaction",

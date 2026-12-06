@@ -34,6 +34,9 @@
     NSMenuItem *pullItem = [[NSMenuItem alloc] initWithTitle:@"Pull OpenCore Logs" action:@selector(triggerPullOpenCoreLogs:) keyEquivalent:@"l"];
     pullItem.target = self.mainWindowController;
     [fileMenu addItem:pullItem];
+    NSMenuItem *refreshItem = [[NSMenuItem alloc] initWithTitle:@"Refresh Target Volumes" action:@selector(onRefreshVolumes:) keyEquivalent:@"R"];
+    refreshItem.target = self.mainWindowController;
+    [fileMenu addItem:refreshItem];
     NSMenuItem *exportItem = [[NSMenuItem alloc] initWithTitle:@"Export Collector Script for Recovery..." action:@selector(triggerExportRecoveryScript:) keyEquivalent:@"e"];
     exportItem.target = self.mainWindowController;
     [fileMenu addItem:exportItem];
@@ -51,6 +54,15 @@
     [editMenu addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
     editItem.submenu = editMenu;
 
+    // Window menu
+    NSMenuItem *winItem = [[NSMenuItem alloc] init];
+    [mainMenu addItem:winItem];
+    NSMenu *winMenu = [[NSMenu alloc] initWithTitle:@"Window"];
+    [winMenu addItemWithTitle:@"Minimize" action:@selector(performMiniaturize:) keyEquivalent:@"m"];
+    [winMenu addItemWithTitle:@"Zoom" action:@selector(performZoom:) keyEquivalent:@""];
+    winItem.submenu = winMenu;
+    NSApp.windowsMenu = winMenu;
+
     NSApp.mainMenu = mainMenu;
 }
 
@@ -61,7 +73,22 @@
     [NSApp activateIgnoringOtherApps:YES];
 }
 
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
+    (void)sender;
+    if (!self.mainWindowController.isBusy) {
+        return NSTerminateNow;
+    }
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.alertStyle = NSAlertStyleInformational;
+    alert.messageText = @"Diagnostics Collection In Progress";
+    alert.informativeText = @"Please wait for the current diagnostics task to finish before quitting PatchCraft Diagnostics.";
+    [alert addButtonWithTitle:@"OK"];
+    [alert runModal];
+    return NSTerminateCancel;
+}
+
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender {
+    (void)sender;
     return YES;
 }
 

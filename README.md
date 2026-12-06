@@ -8,7 +8,7 @@ Built with Objective-C and AppKit (`Universal2`: `x86_64` + `arm64`, macOS 10.13
 
 - **Native macOS GUI (`PatchCraft Diagnostics.app`)**:
   - Live progress streaming and indeterminate progress bar during both unprivileged and elevated (`with administrator privileges`) captures.
-  - Stage selector (including Stage 1 installer, Stage 2 `macOS Update Assistant`, and T2 SEP / AppleKeyStore / bridgeOS hangs), **Target Volume** picker for multi-container APFS and external USB installs (auto-refreshing on mount/unmount, pairing APFS System + Data volumes by Volume Group UUID, and flagging locked/unmounted FileVault volumes and auto-captured USB installer media), short note, custom output folder, and screenshot/photo attachments.
+  - Stage selector (including Stage 1 installer, Stage 2 `macOS Update Assistant`, and T2 SEP / AppleKeyStore / bridgeOS hangs), **Target Volume** picker for multi-container APFS and external USB installs (auto-refreshing on mount/unmount, pairing APFS System + Data volumes by Volume Group UUID, and flagging locked/unmounted FileVault volumes and auto-captured USB installer media), single-archive vs split-archive (`<=24 MB`) toggle, short note, custom output folder, and screenshot/photo attachments.
   - **Pull OpenCore Logs**: archives `opencore-*.txt` and `Lilu_*.txt` from mounted and (optionally) temporarily read-only-mounted EFI partitions into `~/Library/Logs/PatchCraft/Diagnostics/opencore-logs/`.
   - **Logs & Tools menu**: one-click shortcuts to BridgePatcher logs, OCLP logs, archived OpenCore boot logs, `/var/log`, DiagnosticReports, **Open Disk Utility...**, and **Export Collector Script for Recovery...** to copy the standalone `.command` onto a USB drive.
 - **Standalone RecoveryOS & CLI Collector (`collector/Collect-PatchCraft-Diagnostics.command`)**:
@@ -30,11 +30,11 @@ Hardware identifiers (Mac serial number, MLB, ROM, UUIDs, spoofed serial NVRAM k
 ## Building & Testing
 
 ```sh
-# Build Universal2 dist/PatchCraft Diagnostics.app
+# Build Universal2 dist/PatchCraft Diagnostics.app (ad-hoc signed for local testing)
 make app
 
-# Build and package as a Universal2 zip
-./scripts/build-app.sh --zip
+# Build, Developer ID sign (Hardened Runtime), Apple-notarize, staple, and package .zip + .dmg + SHA256SUMS.txt
+./scripts/build-app.sh --release --notarize --zip --dmg
 
 # Run zsh syntax check, Objective-C runner tests, and Python end-to-end triage tests
 make test

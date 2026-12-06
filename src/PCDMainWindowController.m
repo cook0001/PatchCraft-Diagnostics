@@ -1,13 +1,13 @@
 #import "PCDMainWindowController.h"
 #import "PCDDiagnosticsRunner.h"
 
-@interface PCDMainWindowController ()
+@interface PCDMainWindowController () <NSWindowDelegate>
 @property (nonatomic, strong) PCDDiagnosticsRunner *runner;
 @property (nonatomic, strong) NSMutableArray<NSString *> *attachedFiles;
 @property (nonatomic, copy) NSArray<PCDTargetVolume *> *targetVolumes;
 @property (nonatomic, copy) NSString *outputDirectory;
 @property (nonatomic, copy, nullable) NSString *lastOutputPath;
-@property (nonatomic, assign) BOOL isBusy;
+@property (nonatomic, assign, readwrite) BOOL isBusy;
 
 @property (nonatomic, strong) NSPopUpButton *stagePopup;
 @property (nonatomic, strong) NSPopUpButton *targetVolumePopup;
@@ -21,6 +21,7 @@
 
 @property (nonatomic, strong) NSButton *adminCheckbox;
 @property (nonatomic, strong) NSButton *skipUnifiedCheckbox;
+@property (nonatomic, strong) NSButton *singleArchiveCheckbox;
 @property (nonatomic, strong) NSButton *redactIdsCheckbox;
 
 @property (nonatomic, strong) NSTextField *statusLabel;
@@ -36,18 +37,19 @@
 @implementation PCDMainWindowController
 
 - (instancetype)init {
-    NSRect frame = NSMakeRect(0, 0, 700, 660);
+    NSRect frame = NSMakeRect(0, 0, 700, 690);
     NSWindowStyleMask mask = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
     NSWindow *window = [[NSWindow alloc] initWithContentRect:frame
                                                    styleMask:mask
                                                      backing:NSBackingStoreBuffered
                                                        defer:NO];
     window.title = @"PatchCraft Diagnostics";
-    window.minSize = NSMakeSize(620, 560);
+    window.minSize = NSMakeSize(620, 590);
     [window center];
 
     self = [super initWithWindow:window];
     if (self) {
+        window.delegate = self;
         _runner = [[PCDDiagnosticsRunner alloc] init];
         _attachedFiles = [NSMutableArray array];
         _targetVolumes = @[];
@@ -63,6 +65,20 @@
 
 - (void)dealloc {
     [[NSWorkspace sharedWorkspace].notificationCenter removeObserver:self];
+}
+
+- (BOOL)windowShouldClose:(NSWindow *)sender {
+    (void)sender;
+    if (!self.isBusy) {
+        return YES;
+    }
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.alertStyle = NSAlertStyleInformational;
+    alert.messageText = @"Diagnostics Collection In Progress";
+    alert.informativeText = @"Please wait for the current diagnostics task to finish before closing the window.";
+    [alert addButtonWithTitle:@"OK"];
+    [alert runModal];
+    return NO;
 }
 
 - (NSTextField *)makeLabel:(NSString *)text font:(NSFont *)font color:(NSColor *)color {
@@ -139,6 +155,7 @@
     // Options
     self.adminCheckbox = [self makeCheckbox:@"Include admin data (EFI, Preboot, OpenCore logs, dmesg, /var/log)" checked:YES];
     self.skipUnifiedCheckbox = [self makeCheckbox:@"Skip full 3-hour Unified Log (smaller, faster archive)" checked:NO];
+    self.singleArchiveCheckbox = [self makeCheckbox:@"Keep all logs in a single .zip archive (uncheck to split large logs into <=24 MB parts)" checked:NO];
     self.redactIdsCheckbox = [self makeCheckbox:@"Redact hardware identifiers (serial, MLB, UUID, ROM, ApECID) for public issues" checked:NO];
 
     NSTextField *privacyCaption = [self makeLabel:@"Personal data (MAC, Wi-Fi, emails, usernames) is always scrubbed. Hardware identifiers are kept by default for T2 research — share privately unless redaction is checked."
@@ -204,7 +221,7 @@
         noteTitle, self.noteField,
         outTitle, self.outputField, self.chooseOutputButton,
         attachTitle, self.attachLabel, self.attachButton, self.clearAttachButton,
-        self.adminCheckbox, self.skipUnifiedCheckbox, self.redactIdsCheckbox, privacyCaption,
+        self.adminCheckbox, self.skipUnifiedCheckbox, self.singleArchiveCheckbox, self.redactIdsCheckbox, privacyCaption,
         self.statusLabel, self.progressBar, scrollView,
         self.pullOCButton, self.logsMenuButton, self.revealButton, self.collectButton,
     ];
@@ -277,7 +294,9 @@
         [self.adminCheckbox.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:pad],
         [self.skipUnifiedCheckbox.topAnchor constraintEqualToAnchor:self.adminCheckbox.bottomAnchor constant:8],
         [self.skipUnifiedCheckbox.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:pad],
-        [self.redactIdsCheckbox.topAnchor constraintEqualToAnchor:self.skipUnifiedCheckbox.bottomAnchor constant:8],
+        [self.singleArchiveCheckbox.topAnchor constraintEqualToAnchor:self.skipUnifiedCheckbox.bottomAnchor constant:8],
+        [self.singleArchiveCheckbox.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:pad],
+        [self.redactIdsCheckbox.topAnchor constraintEqualToAnchor:self.singleArchiveCheckbox.bottomAnchor constant:8],
         [self.redactIdsCheckbox.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:pad],
 
         [privacyCaption.topAnchor constraintEqualToAnchor:self.redactIdsCheckbox.bottomAnchor constant:8],
@@ -415,6 +434,7 @@
     self.clearAttachButton.enabled = (!busy && self.attachedFiles.count > 0);
     self.adminCheckbox.enabled = !busy;
     self.skipUnifiedCheckbox.enabled = !busy;
+    self.singleArchiveCheckbox.enabled = !busy;
     self.redactIdsCheckbox.enabled = !busy;
     self.pullOCButton.enabled = !busy;
     self.logsMenuButton.enabled = !busy;
@@ -571,6 +591,7 @@
     opts.attachments = [self.attachedFiles copy];
     opts.elevate = (self.adminCheckbox.state == NSControlStateValueOn);
     opts.skipUnifiedLog = (self.skipUnifiedCheckbox.state == NSControlStateValueOn);
+    opts.singleArchive = (self.singleArchiveCheckbox.state == NSControlStateValueOn);
     opts.redactIdentifiers = (self.redactIdsCheckbox.state == NSControlStateValueOn);
 
     __weak typeof(self) weakSelf = self;

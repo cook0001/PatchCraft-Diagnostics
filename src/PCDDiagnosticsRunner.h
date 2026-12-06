@@ -10,6 +10,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy) NSArray<NSString *> *attachments;
 @property (nonatomic, assign) BOOL elevate;
 @property (nonatomic, assign) BOOL skipUnifiedLog;
+@property (nonatomic, assign) BOOL singleArchive;
 @property (nonatomic, assign) BOOL redactIdentifiers;
 @end
 

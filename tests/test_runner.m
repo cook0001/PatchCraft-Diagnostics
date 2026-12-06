@@ -34,6 +34,7 @@ int main(void) {
             @"stage": @"Stage 2\nUpdate Assistant",
             @"note": @"Line1\r\nLine2",
             @"no_unified_log": @YES,
+            @"no_split": @YES,
             @"redact_identifiers": @YES,
             @"attach": @[@"/tmp/photo.jpg"],
         } progressLogPath:&progressPath tempDirOut:&tmpDir error:&err];
@@ -48,26 +49,27 @@ int main(void) {
         CHECK([optText containsString:@"STAGE=Stage 2 Update Assistant"]);
         CHECK([optText containsString:@"NOTE=Line1  Line2"]);
         CHECK([optText containsString:@"NO_UNIFIED_LOG=1"]);
+        CHECK([optText containsString:@"NO_SPLIT=1"]);
         CHECK([optText containsString:@"REDACT_IDENTIFIERS=1"]);
         CHECK([optText containsString:@"ATTACH=/tmp/photo.jpg"]);
         CHECK([optText containsString:@"PROGRESS_LOG="]);
 
-        // 4. Live progress draining reads incremental appends cleanly
+        // 4. Live progress draining reads incremental appends and preserves partial lines
         NSMutableSet<NSString *> *seen = [NSMutableSet set];
         NSMutableArray<NSString *> *lines = [NSMutableArray array];
         unsigned long long offset = 0;
-        [@"Step A\nStep B\n" writeToFile:progressPath atomically:NO encoding:NSUTF8StringEncoding error:nil];
+        [@"Step A\nStep B\nPart" writeToFile:progressPath atomically:NO encoding:NSUTF8StringEncoding error:nil];
         NSUInteger n1 = [PCDDiagnosticsRunner drainProgressFileAtPath:progressPath offset:&offset emittedSeen:seen outputLines:lines onLine:nil];
         CHECK(n1 == 2 && lines.count == 2);
 
         NSFileHandle *wfh = [NSFileHandle fileHandleForWritingAtPath:progressPath];
         [wfh seekToEndOfFile];
-        [wfh writeData:[@"Step C\n" dataUsingEncoding:NSUTF8StringEncoding]];
+        [wfh writeData:[@"ial C\n" dataUsingEncoding:NSUTF8StringEncoding]];
         [wfh closeFile];
         NSUInteger n2 = [PCDDiagnosticsRunner drainProgressFileAtPath:progressPath offset:&offset emittedSeen:seen outputLines:lines onLine:nil];
-        CHECK(n2 == 1 && lines.count == 3 && [lines[2] isEqualToString:@"Step C"]);
+        CHECK(n2 == 1 && lines.count == 3 && [lines[2] isEqualToString:@"Partial C"]);
 
-        // 5. syncMountedOpenCoreLogs copies regular logs, skips symlinks, and deduplicates
+        // 5. syncMountedOpenCoreLogs copies root and EFI/OC logs, skips symlinks, and deduplicates
         NSFileManager *fm = [NSFileManager defaultManager];
         NSString *fakeVols = [tmpDir stringByAppendingPathComponent:@"Volumes"];
         NSString *efiRoot = [fakeVols stringByAppendingPathComponent:@"EFI"];
@@ -75,7 +77,7 @@ int main(void) {
         NSString *destDir = [tmpDir stringByAppendingPathComponent:@"dest"];
         CHECK([fm createDirectoryAtPath:ocDir withIntermediateDirectories:YES attributes:nil error:nil]);
         [@"OC debug log\n" writeToFile:[efiRoot stringByAppendingPathComponent:@"opencore-2026-12-06.txt"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
-        [@"Lilu debug log\n" writeToFile:[efiRoot stringByAppendingPathComponent:@"Lilu_1.7.0.txt"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        [@"Lilu debug log\n" writeToFile:[ocDir stringByAppendingPathComponent:@"Lilu_1.7.0.txt"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
         CHECK(symlink("/etc/hosts", [efiRoot stringByAppendingPathComponent:@"opencore-link.txt"].fileSystemRepresentation) == 0);
 
         NSArray<NSString *> *copied1 = [PCDDiagnosticsRunner syncMountedOpenCoreLogsFromVolumesRoot:fakeVols destinationDir:destDir];
@@ -259,6 +261,7 @@ int main(void) {
         runOpts.note = @"ObjC runner smoke test";
         runOpts.elevate = NO;
         runOpts.skipUnifiedLog = YES;
+        runOpts.singleArchive = YES;
         runOpts.redactIdentifiers = YES;
 
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
