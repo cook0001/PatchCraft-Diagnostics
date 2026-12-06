@@ -4,6 +4,39 @@ Standalone native macOS diagnostics and log collection app for troubleshooting B
 
 Built with Objective-C and AppKit (`Universal2`: `x86_64` + `arm64`, macOS 10.13 High Sierra through macOS 26 Tahoe) with zero external runtime dependencies, bundling a standalone `zsh` collector (`Collect-PatchCraft-Diagnostics.command`) that also runs directly in macOS Recovery Terminal.
 
+## Download & Quick Start
+
+Download the signed and Apple-notarized app (`.dmg` or `.zip`) from [GitHub Releases](https://github.com/cook0001/PatchCraft-Diagnostics/releases/latest), or run the standalone collector directly from Terminal.
+
+### Terminal (macOS 10.13+)
+
+Download and verify the collector against `SHA256SUMS.txt`, then run it:
+
+```sh
+curl -fsSLO https://github.com/cook0001/PatchCraft-Diagnostics/releases/latest/download/Collect-PatchCraft-Diagnostics.command
+curl -fsSLO https://github.com/cook0001/PatchCraft-Diagnostics/releases/latest/download/SHA256SUMS.txt
+grep Collect-PatchCraft-Diagnostics.command SHA256SUMS.txt | shasum -a 256 -c -
+zsh ./Collect-PatchCraft-Diagnostics.command
+```
+
+Useful CLI flags:
+- `--redact-identifiers` — also redact hardware serials, MLB, ROM, UUIDs, and `ApECID` for public GitHub issues.
+- `--no-split` — keep everything in a single `.zip` instead of splitting at 24 MB.
+- `--target-volume /Volumes/<Name>` — collect offline panics, logs, and APFS drive info from another mounted macOS volume.
+- `--no-unified-log` — skip the full 3-hour Unified Log for a smaller, faster archive.
+
+### macOS Recovery Terminal
+
+Either export `Collect-PatchCraft-Diagnostics.command` to a USB drive using **Logs & Tools -> Export Collector Script for Recovery...** in the app, or download it directly onto a mounted USB drive in Recovery Terminal (if networking is available):
+
+```sh
+cd /Volumes/<DriveName>
+curl -fsSLO https://github.com/cook0001/PatchCraft-Diagnostics/releases/latest/download/Collect-PatchCraft-Diagnostics.command
+curl -fsSLO https://github.com/cook0001/PatchCraft-Diagnostics/releases/latest/download/SHA256SUMS.txt
+grep Collect-PatchCraft-Diagnostics.command SHA256SUMS.txt | shasum -a 256 -c -
+zsh ./Collect-PatchCraft-Diagnostics.command --terminal --out /Volumes/<DriveName>
+```
+
 ## Features
 
 - **Native macOS GUI (`PatchCraft Diagnostics.app`)**:
@@ -38,14 +71,6 @@ make app
 
 # Run zsh syntax check, Objective-C runner tests, and Python end-to-end triage tests
 make test
-```
-
-## Standalone RecoveryOS Usage
-
-Use **Logs & Tools -> Export Collector Script for Recovery...** in the app to copy `Collect-PatchCraft-Diagnostics.command` onto a USB drive, then run from Recovery Terminal:
-
-```sh
-zsh /Volumes/<DriveName>/Collect-PatchCraft-Diagnostics.command --terminal --out /Volumes/<DriveName>
 ```
 
 ## License
