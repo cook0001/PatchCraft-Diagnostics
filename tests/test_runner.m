@@ -90,9 +90,166 @@ int main(void) {
         struct stat stExp;
         CHECK(stat(exported.fileSystemRepresentation, &stExp) == 0 && (stExp.st_mode & 0777) == 0755);
 
+        // 7. Target volume discovery parser (multi-container APFS, renamed Data volume group,
+        //    USB Stage 1/2 install data, locked FileVault USB, USB Installer media, Disk Image filter)
+        NSString *mockRoot = [tmpDir stringByAppendingPathComponent:@"mock_vols"];
+        NSString *mockSequoiaSys = [mockRoot stringByAppendingPathComponent:@"Sequoia"];
+        NSString *mockSequoiaData = [mockRoot stringByAppendingPathComponent:@"CustomDataName"];
+        NSString *mockUsbStage2 = [mockRoot stringByAppendingPathComponent:@"TahoeUSB"];
+        NSString *mockUsbInstaller = [mockRoot stringByAppendingPathComponent:@"InstallTahoe"];
+        CHECK([fm createDirectoryAtPath:[mockSequoiaSys stringByAppendingPathComponent:@"System/Library/CoreServices"] withIntermediateDirectories:YES attributes:nil error:nil]);
+        CHECK([fm createDirectoryAtPath:mockSequoiaData withIntermediateDirectories:YES attributes:nil error:nil]);
+        CHECK([fm createDirectoryAtPath:[mockUsbStage2 stringByAppendingPathComponent:@"macOS Install Data"] withIntermediateDirectories:YES attributes:nil error:nil]);
+        CHECK([fm createDirectoryAtPath:[mockUsbInstaller stringByAppendingPathComponent:@"Install macOS Tahoe.app"] withIntermediateDirectories:YES attributes:nil error:nil]);
+        NSDictionary *svPlist = @{@"ProductVersion": @"15.6", @"ProductBuildVersion": @"24G84"};
+        CHECK([svPlist writeToFile:[mockSequoiaSys stringByAppendingPathComponent:@"System/Library/CoreServices/SystemVersion.plist"] atomically:YES]);
+
+        NSDictionary *mockDiskList = @{
+            @"AllDisksAndPartitions": @[
+                @{
+                    @"DeviceIdentifier": @"disk1",
+                    @"OSInternal": @NO,
+                    @"APFSVolumes": @[
+                        @{
+                            @"DeviceIdentifier": @"disk1s4",
+                            @"VolumeName": @"BootOS",
+                            @"MountedSnapshots": @[@{@"SnapshotMountPoint": @"/", @"SnapshotBSD": @"disk1s4s1"}],
+                        },
+                        @{@"DeviceIdentifier": @"disk1s7", @"VolumeName": @"BootOS - Data", @"MountPoint": @"/System/Volumes/Data"},
+                        @{@"DeviceIdentifier": @"disk1s5", @"VolumeName": @"Sequoia", @"MountPoint": mockSequoiaSys},
+                        @{@"DeviceIdentifier": @"disk1s1", @"VolumeName": @"CustomDataName", @"MountPoint": mockSequoiaData},
+                        @{@"DeviceIdentifier": @"disk1s2", @"VolumeName": @"Preboot", @"MountPoint": @"/System/Volumes/Preboot"},
+                    ],
+                },
+                @{
+                    @"DeviceIdentifier": @"disk3",
+                    @"OSInternal": @NO,
+                    @"APFSVolumes": @[
+                        @{@"DeviceIdentifier": @"disk3s1", @"VolumeName": @"TahoeUSB", @"MountPoint": mockUsbStage2},
+                        @{@"DeviceIdentifier": @"disk3s2", @"VolumeName": @"LockedUSB"},
+                    ],
+                },
+                @{
+                    @"DeviceIdentifier": @"disk4",
+                    @"OSInternal": @NO,
+                    @"Partitions": @[
+                        @{@"DeviceIdentifier": @"disk4s1", @"Content": @"EFI", @"VolumeName": @"EFI"},
+                        @{@"DeviceIdentifier": @"disk4s2", @"Content": @"Apple_HFS", @"VolumeName": @"Install macOS Tahoe", @"MountPoint": mockUsbInstaller},
+                    ],
+                },
+                @{
+                    @"DeviceIdentifier": @"disk5",
+                    @"OSInternal": @YES,
+                    @"APFSVolumes": @[
+                        @{@"DeviceIdentifier": @"disk5s1", @"VolumeName": @"SimRuntime", @"MountPoint": @"/Library/Developer/CoreSimulator"},
+                    ],
+                },
+            ],
+        };
+        NSDictionary *mockApfsList = @{
+            @"Containers": @[
+                @{
+                    @"ContainerReference": @"disk1",
+                    @"DesignatedPhysicalStore": @"disk0s2",
+                    @"Volumes": @[
+                        @{@"DeviceIdentifier": @"disk1s4", @"Name": @"BootOS", @"Roles": @[@"System"], @"Locked": @NO},
+                        @{@"DeviceIdentifier": @"disk1s7", @"Name": @"BootOS - Data", @"Roles": @[@"Data"], @"Locked": @NO},
+                        @{@"DeviceIdentifier": @"disk1s5", @"Name": @"Sequoia", @"Roles": @[@"System"], @"Locked": @NO},
+                        @{@"DeviceIdentifier": @"disk1s1", @"Name": @"CustomDataName", @"Roles": @[@"Data"], @"Locked": @NO},
+                        @{@"DeviceIdentifier": @"disk1s2", @"Name": @"Preboot", @"Roles": @[@"Preboot"], @"Locked": @NO},
+                    ],
+                },
+                @{
+                    @"ContainerReference": @"disk3",
+                    @"DesignatedPhysicalStore": @"disk2s2",
+                    @"Volumes": @[
+                        @{@"DeviceIdentifier": @"disk3s1", @"Name": @"TahoeUSB", @"Roles": @[], @"Locked": @NO},
+                        @{@"DeviceIdentifier": @"disk3s2", @"Name": @"LockedUSB", @"Roles": @[], @"Locked": @YES},
+                    ],
+                },
+                @{
+                    @"ContainerReference": @"disk5",
+                    @"DesignatedPhysicalStore": @"disk5s0",
+                    @"Volumes": @[
+                        @{@"DeviceIdentifier": @"disk5s1", @"Name": @"SimRuntime", @"Roles": @[], @"Locked": @NO},
+                    ],
+                },
+            ],
+        };
+        NSDictionary *mockVolGroups = @{
+            @"Containers": @[
+                @{
+                    @"ContainerReference": @"disk1",
+                    @"VolumeGroups": @[
+                        @{
+                            @"APFSVolumeGroupUUID": @"BOOT-GROUP-UUID",
+                            @"Volumes": @[
+                                @{@"DeviceIdentifier": @"disk1s4", @"Role": @"System"},
+                                @{@"DeviceIdentifier": @"disk1s7", @"Role": @"Data"},
+                            ],
+                        },
+                        @{
+                            @"APFSVolumeGroupUUID": @"SEQ-GROUP-UUID",
+                            @"Volumes": @[
+                                @{@"DeviceIdentifier": @"disk1s5", @"Role": @"System"},
+                                @{@"DeviceIdentifier": @"disk1s1", @"Role": @"Data"},
+                            ],
+                        },
+                    ],
+                },
+            ],
+        };
+        NSDictionary *mockDiskInfo = @{
+            @"disk1": @{@"BusProtocol": @"PCI", @"Internal": @YES, @"OSInternalMedia": @NO},
+            @"disk3": @{@"BusProtocol": @"USB", @"Internal": @NO, @"OSInternalMedia": @NO},
+            @"disk4": @{@"BusProtocol": @"USB", @"Internal": @NO, @"OSInternalMedia": @NO},
+            @"disk5": @{@"BusProtocol": @"Disk Image", @"Internal": @NO, @"OSInternalMedia": @YES},
+        };
+
+        NSArray<PCDTargetVolume *> *parsedVols = [PCDDiagnosticsRunner parseTargetVolumesFromDiskListPlist:mockDiskList
+                                                                                             apfsListPlist:mockApfsList
+                                                                                         volumeGroupsPlist:mockVolGroups
+                                                                                          diskInfoByDevice:mockDiskInfo
+                                                                                              bootRootPath:@"/"];
+        // Expect 5 items: Current boot, Sequoia (paired group), TahoeUSB (Stage 1/2), LockedUSB (disabled), Install macOS Tahoe (auto-captured disabled)
+        CHECK(parsedVols.count == 5);
+        CHECK(parsedVols[0].isCurrentBoot && parsedVols[0].isSelectable && parsedVols[0].mountPath == nil);
+
+        PCDTargetVolume *seqVol = parsedVols[1];
+        CHECK([seqVol.mountPath isEqualToString:mockSequoiaSys]);
+        CHECK([seqVol.pairedDataMountPath isEqualToString:mockSequoiaData]);
+        CHECK([seqVol.volumeGroupUUID isEqualToString:@"SEQ-GROUP-UUID"]);
+        CHECK(seqVol.isSelectable && seqVol.isInternal && seqVol.isAPFS);
+        CHECK([seqVol.displayTitle containsString:@"15.6 (24G84)"]);
+        CHECK([seqVol.displayTitle containsString:@"Internal PCI"]);
+
+        PCDTargetVolume *usbStageVol = parsedVols[2];
+        CHECK([usbStageVol.mountPath isEqualToString:mockUsbStage2]);
+        CHECK(usbStageVol.isSelectable && !usbStageVol.isInternal && usbStageVol.hasInstallData);
+        CHECK([usbStageVol.displayTitle containsString:@"Stage 1/2 Install Data"]);
+        CHECK([usbStageVol.displayTitle containsString:@"USB"]);
+
+        PCDTargetVolume *lockedVol = parsedVols[3];
+        CHECK(!lockedVol.isSelectable && lockedVol.isLocked && lockedVol.mountPath == nil);
+        CHECK([lockedVol.displayTitle containsString:@"Locked"]);
+        CHECK([lockedVol.displayTitle containsString:@"Disk Utility"]);
+
+        PCDTargetVolume *usbInstVol = parsedVols[4];
+        CHECK(!usbInstVol.isSelectable && usbInstVol.isInstallerMedia);
+        CHECK([usbInstVol.displayTitle containsString:@"auto-captured"]);
+
+        // 8. Live discoverTargetVolumes sanity check on this Mac
+        NSArray<PCDTargetVolume *> *liveVols = [PCDDiagnosticsRunner discoverTargetVolumes];
+        CHECK(liveVols.count >= 1);
+        CHECK(liveVols[0].isCurrentBoot && liveVols[0].isSelectable);
+        for (PCDTargetVolume *lv in liveVols) {
+            CHECK(![lv.busProtocol isEqualToString:@"Disk Image"]);
+            CHECK(![lv.displayTitle containsString:@"Simulator"]);
+        }
+
         [fm removeItemAtPath:tmpDir error:nil];
 
-        // 7. End-to-end unprivileged collector smoke test via PCDDiagnosticsRunner
+        // 9. End-to-end unprivileged collector smoke test via PCDDiagnosticsRunner
         NSString *outDir = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"pcd-e2e-%u", getpid()]];
         [fm createDirectoryAtPath:outDir withIntermediateDirectories:YES attributes:nil error:nil];
 

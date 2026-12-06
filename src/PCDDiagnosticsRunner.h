@@ -29,6 +29,25 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) BOOL exists;
 @end
 
+@interface PCDTargetVolume : NSObject
+@property (nonatomic, copy) NSString *displayTitle;
+@property (nonatomic, copy, nullable) NSString *mountPath;
+@property (nonatomic, copy, nullable) NSString *pairedDataMountPath;
+@property (nonatomic, copy) NSString *deviceIdentifier;
+@property (nonatomic, copy) NSString *containerIdentifier;
+@property (nonatomic, copy) NSString *volumeGroupUUID;
+@property (nonatomic, copy) NSString *busProtocol;
+@property (nonatomic, copy) NSString *macOSVersion;
+@property (nonatomic, assign) BOOL isInternal;
+@property (nonatomic, assign) BOOL isAPFS;
+@property (nonatomic, assign) BOOL isMounted;
+@property (nonatomic, assign) BOOL isLocked;
+@property (nonatomic, assign) BOOL isCurrentBoot;
+@property (nonatomic, assign) BOOL isSelectable;
+@property (nonatomic, assign) BOOL hasInstallData;
+@property (nonatomic, assign) BOOL isInstallerMedia;
+@end
+
 typedef void (^PCDOutputLineHandler)(NSString *line);
 typedef void (^PCDCompletionHandler)(PCDDiagnosticsResult *result);
 
@@ -40,6 +59,12 @@ typedef void (^PCDCompletionHandler)(PCDDiagnosticsResult *result);
 + (NSString *)openCoreLogsDirectory;
 + (nullable NSString *)findCollectorScript;
 + (NSArray<PCDLogLocation *> *)discoverPatcherLogDirectories;
++ (NSArray<PCDTargetVolume *> *)discoverTargetVolumes;
++ (NSArray<PCDTargetVolume *> *)parseTargetVolumesFromDiskListPlist:(nullable NSDictionary *)diskList
+                                                      apfsListPlist:(nullable NSDictionary *)apfsList
+                                                  volumeGroupsPlist:(nullable NSDictionary *)volGroups
+                                                   diskInfoByDevice:(NSDictionary<NSString *, NSDictionary *> *)diskInfoByDevice
+                                                       bootRootPath:(NSString *)bootRootPath;
 
 + (NSString *)sanitizeOptionValue:(NSString *)value;
 + (NSString *)escapeForAppleScript:(NSString *)value;

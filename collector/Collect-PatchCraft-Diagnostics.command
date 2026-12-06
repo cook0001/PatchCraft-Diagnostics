@@ -7,7 +7,7 @@
 emulate -L zsh
 setopt NULL_GLOB
 
-SCRIPT_VERSION="1.1.0"
+SCRIPT_VERSION="1.2.0"
 SCRIPT_PATH="${0:A}"
 SCRIPT_DIR="${SCRIPT_PATH:h}"
 
@@ -48,6 +48,14 @@ OWNER_UID_GID=""
 PROGRESS_LOG=""
 INSTALLER_STAGE_DATA_FOUND=0
 INSTALLER_LOG_COUNT=0
+INSTALLER_USB_COUNT=0
+RESOLVED_SYS_ROOT=""
+RESOLVED_DATA_ROOT=""
+RESOLVED_VOL_GROUP=""
+RESOLVED_CONTAINER=""
+RESOLVED_BUS_PROTOCOL=""
+RESOLVED_DEVICE_LOC=""
+RESOLVED_MEDIA_NAME=""
 
 IS_RECOVERY=0
 HAS_GUI=0
@@ -672,16 +680,140 @@ efi_security_summary() {
     print -r -- "Patcher version in EFI: ${v}"
 }
 
+# Query concise disk bus/location/media metadata for a device identifier or mount path.
+# Sets EFI_META_DEV, EFI_META_WHOLE, EFI_META_PROTO, EFI_META_LOC, EFI_META_MEDIA, EFI_META_VOLNAME, EFI_META_SIZE, EFI_META_TAG.
+query_disk_metadata() {
+    local target="$1"
+    EFI_META_DEV=""
+    EFI_META_WHOLE=""
+    EFI_META_PROTO=""
+    EFI_META_LOC=""
+    EFI_META_MEDIA=""
+    EFI_META_VOLNAME=""
+    EFI_META_SIZE=""
+    EFI_META_TAG=""
+    [[ -n "$target" ]] || return 1
+
+    local info whole_info phys_store phys_info
+    info="$(/usr/sbin/diskutil info "$target" 2>/dev/null || true)"
+    [[ -n "$info" ]] || return 1
+
+    EFI_META_DEV="$(print -r -- "$info" | LC_ALL=C /usr/bin/awk -F': *' '/Device Identifier:/ {print $2; exit}')"
+    EFI_META_WHOLE="$(print -r -- "$info" | LC_ALL=C /usr/bin/awk -F': *' '/Part of Whole:/ {print $2; exit}')"
+    EFI_META_PROTO="$(print -r -- "$info" | LC_ALL=C /usr/bin/awk -F': *' '/Protocol:/ {print $2; exit}')"
+    EFI_META_LOC="$(print -r -- "$info" | LC_ALL=C /usr/bin/awk -F': *' '/Device Location:/ {print $2; exit}')"
+    EFI_META_MEDIA="$(print -r -- "$info" | LC_ALL=C /usr/bin/awk -F': *' '/Device \/ Media Name:/ {print $2; exit}')"
+    EFI_META_VOLNAME="$(print -r -- "$info" | LC_ALL=C /usr/bin/awk -F': *' '/Volume Name:/ {print $2; exit}')"
+    EFI_META_SIZE="$(print -r -- "$info" | LC_ALL=C /usr/bin/awk -F': *' '/Disk Size:/ {print $2; exit}')"
+    phys_store="$(print -r -- "$info" | LC_ALL=C /usr/bin/awk -F': *' '/APFS Physical Store:/ {print $2; exit}')"
+
+    local media_dev="$EFI_META_WHOLE"
+    if [[ -n "$phys_store" ]]; then
+        phys_info="$(/usr/sbin/diskutil info "$phys_store" 2>/dev/null || true)"
+        local phys_whole
+        phys_whole="$(print -r -- "$phys_info" | LC_ALL=C /usr/bin/awk -F': *' '/Part of Whole:/ {print $2; exit}')"
+        [[ -n "$phys_whole" ]] && media_dev="$phys_whole"
+    fi
+    if [[ -z "$EFI_META_MEDIA" && -n "$media_dev" ]]; then
+        whole_info="$(/usr/sbin/diskutil info "$media_dev" 2>/dev/null || true)"
+        EFI_META_MEDIA="$(print -r -- "$whole_info" | LC_ALL=C /usr/bin/awk -F': *' '/Device \/ Media Name:/ {print $2; exit}')"
+        [[ -z "$EFI_META_PROTO" ]] && EFI_META_PROTO="$(print -r -- "$whole_info" | LC_ALL=C /usr/bin/awk -F': *' '/Protocol:/ {print $2; exit}')"
+        [[ -z "$EFI_META_LOC" ]] && EFI_META_LOC="$(print -r -- "$whole_info" | LC_ALL=C /usr/bin/awk -F': *' '/Device Location:/ {print $2; exit}')"
+    fi
+
+    local parts=""
+    [[ -n "$EFI_META_LOC" ]] && parts="$EFI_META_LOC"
+    if [[ -n "$EFI_META_PROTO" ]]; then
+        parts="${parts:+${parts}, }${EFI_META_PROTO}"
+    fi
+    if [[ -n "$EFI_META_MEDIA" ]]; then
+        parts="${parts:+${parts} — }${EFI_META_MEDIA}"
+    fi
+    EFI_META_TAG="$parts"
+    return 0
+}
+
+# Resolve an APFS System + Data volume pair using APFS Volume Group UUID when available
+# (macOS 10.15+), falling back cleanly to "<vol> - Data" suffix matching on 10.13-10.14 or HFS+.
+resolve_apfs_volume_pair() {
+    local target="$1"
+    RESOLVED_SYS_ROOT="$target"
+    RESOLVED_DATA_ROOT="$target"
+    RESOLVED_VOL_GROUP=""
+    RESOLVED_CONTAINER=""
+    RESOLVED_BUS_PROTOCOL=""
+    RESOLVED_DEVICE_LOC=""
+    RESOLVED_MEDIA_NAME=""
+
+    [[ -n "$target" && -d "$target" ]] || return 1
+
+    local info
+    info="$(/usr/sbin/diskutil info "$target" 2>/dev/null || true)"
+    if [[ -n "$info" ]]; then
+        RESOLVED_VOL_GROUP="$(print -r -- "$info" | LC_ALL=C /usr/bin/awk -F': *' '/APFS Volume Group:/ {print $2; exit}')"
+        RESOLVED_CONTAINER="$(print -r -- "$info" | LC_ALL=C /usr/bin/awk -F': *' '/APFS Container:/ {print $2; exit}')"
+        RESOLVED_BUS_PROTOCOL="$(print -r -- "$info" | LC_ALL=C /usr/bin/awk -F': *' '/Protocol:/ {print $2; exit}')"
+        RESOLVED_DEVICE_LOC="$(print -r -- "$info" | LC_ALL=C /usr/bin/awk -F': *' '/Device Location:/ {print $2; exit}')"
+    fi
+    if query_disk_metadata "$target"; then
+        [[ -z "$RESOLVED_BUS_PROTOCOL" ]] && RESOLVED_BUS_PROTOCOL="$EFI_META_PROTO"
+        [[ -z "$RESOLVED_DEVICE_LOC" ]] && RESOLVED_DEVICE_LOC="$EFI_META_LOC"
+        RESOLVED_MEDIA_NAME="$EFI_META_MEDIA"
+    fi
+
+    if [[ -n "$RESOLVED_VOL_GROUP" ]]; then
+        local vg_out sys_dev data_dev mp
+        if [[ -n "$RESOLVED_CONTAINER" ]]; then
+            vg_out="$(/usr/sbin/diskutil apfs listVolumeGroups "$RESOLVED_CONTAINER" 2>/dev/null || true)"
+        else
+            vg_out="$(/usr/sbin/diskutil apfs listVolumeGroups 2>/dev/null || true)"
+        fi
+        if [[ -n "$vg_out" ]]; then
+            sys_dev="$(print -r -- "$vg_out" | LC_ALL=C /usr/bin/awk -v g="$RESOLVED_VOL_GROUP" '
+                /Volume Group / { in_g = (index($0, g) > 0); next }
+                in_g && /APFS Volume Disk \(Role\):/ && /\(System\)/ { print $5; exit }
+            ')"
+            data_dev="$(print -r -- "$vg_out" | LC_ALL=C /usr/bin/awk -v g="$RESOLVED_VOL_GROUP" '
+                /Volume Group / { in_g = (index($0, g) > 0); next }
+                in_g && /APFS Volume Disk \(Role\):/ && /\(Data\)/ { print $5; exit }
+            ')"
+            if [[ -n "$sys_dev" ]]; then
+                mp="$(/usr/sbin/diskutil info "$sys_dev" 2>/dev/null | LC_ALL=C /usr/bin/awk -F': *' '/Mount Point:/ {print $2; exit}')"
+                [[ -n "$mp" && -d "$mp" ]] && RESOLVED_SYS_ROOT="$mp"
+            fi
+            if [[ -n "$data_dev" ]]; then
+                mp="$(/usr/sbin/diskutil info "$data_dev" 2>/dev/null | LC_ALL=C /usr/bin/awk -F': *' '/Mount Point:/ {print $2; exit}')"
+                [[ -n "$mp" && -d "$mp" ]] && RESOLVED_DATA_ROOT="$mp"
+            fi
+        fi
+    fi
+
+    if [[ "$RESOLVED_SYS_ROOT" == "$RESOLVED_DATA_ROOT" ]]; then
+        if [[ -d "${target} - Data" ]]; then
+            RESOLVED_DATA_ROOT="${target} - Data"
+        elif [[ "$target" == *" - Data" && -d "${target% - Data}" ]]; then
+            RESOLVED_SYS_ROOT="${target% - Data}"
+        fi
+    fi
+    return 0
+}
+
 capture_efi_tree_from() {
     local efi_root="$1"
     local tag="$2"
     local out_base="$3"
+    local efi_dev="${4:-}"
 
     [[ -d "$efi_root" ]] || return 1
 
     local found_anything=0
     local dst="$out_base/$tag"
     local f base
+    local meta_target="${efi_dev:-$efi_root}"
+    local has_meta=0
+    if query_disk_metadata "$meta_target"; then
+        has_meta=1
+    fi
 
     for f in \
         "$efi_root"/opencore-*.txt "$efi_root"/EFI/opencore-*.txt "$efi_root"/EFI/OC/opencore-*.txt \
@@ -704,6 +836,9 @@ capture_efi_tree_from() {
         fi
         {
             print -r -- "Source: $efi_root"
+            if [[ $has_meta -eq 1 ]]; then
+                print -r -- "Disk: ${EFI_META_DEV:-unknown} | ${EFI_META_LOC:-unknown} | ${EFI_META_PROTO:-unknown} | ${EFI_META_MEDIA:-unknown}"
+            fi
             print -r -- ""
             print -r -- "=== ACPI ==="
             /bin/ls -la "$efi_root/EFI/OC/ACPI" 2>&1 || true
@@ -728,6 +863,18 @@ capture_efi_tree_from() {
         } | sanitize_text > "$dst/inventory.txt"
         ((EFI_COUNT++))
         found_anything=1
+    fi
+
+    if [[ $found_anything -eq 1 && $has_meta -eq 1 ]]; then
+        {
+            print -r -- "Device Identifier: ${EFI_META_DEV:-unknown}"
+            print -r -- "Parent Whole Disk: ${EFI_META_WHOLE:-unknown}"
+            print -r -- "Device Location: ${EFI_META_LOC:-unknown}"
+            print -r -- "Protocol: ${EFI_META_PROTO:-unknown}"
+            print -r -- "Media Name: ${EFI_META_MEDIA:-unknown}"
+            print -r -- "Volume Name: ${EFI_META_VOLNAME:-unknown}"
+            print -r -- "Disk Size: ${EFI_META_SIZE:-unknown}"
+        } | sanitize_text > "$dst/disk_info.txt"
     fi
 
     [[ $found_anything -eq 1 ]]
@@ -819,7 +966,7 @@ run_opencore_logs_only() {
 
     local -a temp_mounts=()
     local mnt_root=""
-    mnt_root="$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/bridgepatcher-oclogs.XXXXXX")"
+    mnt_root="$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/patchcraft-oclogs.XXXXXX")"
 
     cleanup_oclogs() {
         local mp
@@ -902,7 +1049,7 @@ run_privileged_helper() {
 
     local -a temp_mounts=()
     local mnt_root
-    mnt_root="$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/bridgepatcher-diag-efi.XXXXXX")"
+    mnt_root="$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/patchcraft-diag-efi.XXXXXX")"
 
     cleanup_priv() {
         local mp
@@ -925,16 +1072,20 @@ run_privileged_helper() {
     local -a efi_devs
     efi_devs=(${(f)"$(/usr/sbin/diskutil list 2>/dev/null | LC_ALL=C /usr/bin/awk '/^[[:space:]]*[0-9]+:[[:space:]]+EFI[[:space:]]/ {print $NF}')"})
 
-    local dev info mounted mpoint tmp_mp
+    local dev info mounted mpoint tmp_mp disk_tag
     for dev in "${efi_devs[@]}"; do
         [[ "$dev" == disk* ]] || continue
         info="$(/usr/sbin/diskutil info "$dev" 2>/dev/null || true)"
         mounted="$(print -r -- "$info" | LC_ALL=C /usr/bin/awk -F': *' '/Mounted:/ {print $2; exit}')"
         mpoint="$(print -r -- "$info" | LC_ALL=C /usr/bin/awk -F': *' '/Mount Point:/ {print $2; exit}')"
+        disk_tag=""
+        if query_disk_metadata "$dev" && [[ -n "$EFI_META_TAG" ]]; then
+            disk_tag=" [${EFI_META_TAG}]"
+        fi
 
         if [[ "$mounted" == "Yes" && -n "$mpoint" && -d "$mpoint" ]]; then
-            print -r -- "$dev: already mounted at $mpoint" >> "$disc_log"
-            if capture_efi_tree_from "$mpoint" "esp_${dev}" "$priv_dir/efi"; then
+            print -r -- "${dev}${disk_tag}: already mounted at $mpoint" >> "$disc_log"
+            if capture_efi_tree_from "$mpoint" "esp_${dev}" "$priv_dir/efi" "$dev"; then
                 print -r -- "  -> captured EFI/OpenCore data" >> "$disc_log"
             else
                 print -r -- "  -> no EFI/OC or OpenCore logs present" >> "$disc_log"
@@ -944,8 +1095,8 @@ run_privileged_helper() {
             /bin/mkdir -p "$tmp_mp"
             if /usr/sbin/diskutil mount readOnly nobrowse -mountPoint "$tmp_mp" "$dev" >/dev/null 2>&1; then
                 temp_mounts+=("$tmp_mp")
-                print -r -- "$dev: temporarily mounted read-only (nobrowse)" >> "$disc_log"
-                if capture_efi_tree_from "$tmp_mp" "esp_${dev}" "$priv_dir/efi"; then
+                print -r -- "${dev}${disk_tag}: temporarily mounted read-only (nobrowse)" >> "$disc_log"
+                if capture_efi_tree_from "$tmp_mp" "esp_${dev}" "$priv_dir/efi" "$dev"; then
                     print -r -- "  -> captured EFI/OpenCore data" >> "$disc_log"
                 else
                     print -r -- "  -> no EFI/OC or OpenCore logs present" >> "$disc_log"
@@ -953,7 +1104,7 @@ run_privileged_helper() {
                 /usr/sbin/diskutil unmount "$tmp_mp" >/dev/null 2>&1 || /usr/sbin/diskutil unmount force "$tmp_mp" >/dev/null 2>&1 || true
                 /bin/rmdir "$tmp_mp" 2>/dev/null || true
             else
-                print -r -- "$dev: failed to mount read-only" >> "$disc_log"
+                print -r -- "${dev}${disk_tag}: failed to mount read-only" >> "$disc_log"
                 /bin/rmdir "$tmp_mp" 2>/dev/null || true
             fi
         fi
@@ -1041,10 +1192,9 @@ run_privileged_helper() {
     fi
 
     if [[ -n "$offline_target" && -d "$offline_target" ]]; then
-        local data_root="$offline_target"
-        if [[ -d "${offline_target} - Data" ]]; then
-            data_root="${offline_target} - Data"
-        fi
+        resolve_apfs_volume_pair "$offline_target"
+        local sys_root="$RESOLVED_SYS_ROOT"
+        local data_root="$RESOLVED_DATA_ROOT"
         for lf in "$data_root"/private/var/log/install.log "$data_root"/private/var/log/system.log "$data_root"/private/var/log/wifi.log "$data_root"/private/var/log/fsck_apfs.log; do
             [[ -f "$lf" && -r "$lf" ]] || continue
             /usr/bin/tail -n 25000 "$lf" > "$priv_dir/offline_var_log/${lf:t}" 2>/dev/null || true
@@ -1073,7 +1223,7 @@ run_privileged_helper() {
         # Read-only file system check of the panic install, the verify half of Disk Utility's
         # First Aid (diskutil verifyVolume never repairs)
         local vv
-        typeset -U verify_vols=("$offline_target" "$data_root")
+        typeset -U verify_vols=("$sys_root" "$data_root")
         for vv in "${verify_vols[@]}"; do
             print -r -- "=== diskutil verifyVolume $vv ===" >> "$priv_dir/offline_verify.txt"
             /usr/sbin/diskutil verifyVolume "$vv" >> "$priv_dir/offline_verify.txt" 2>&1
@@ -1102,11 +1252,11 @@ prompt_issue_context() {
             "GUI / Settings / Updater"
             "Other"
         )
-        ISSUE_STAGE="$(ui_choose_from_list "BridgePatcher Diagnostics" "Where does the issue happen? (Optional — click Skip to leave blank)" "${stages[@]}")"
+        ISSUE_STAGE="$(ui_choose_from_list "PatchCraft Diagnostics" "Where does the issue happen? (Optional — click Skip to leave blank)" "${stages[@]}")"
     fi
 
     if [[ -z "$ISSUE_NOTE" ]]; then
-        ISSUE_NOTE="$(ui_ask_text "BridgePatcher Diagnostics" "Briefly describe what went wrong (optional — included in SUMMARY.md):")"
+        ISSUE_NOTE="$(ui_ask_text "PatchCraft Diagnostics" "Briefly describe what went wrong (optional — included in SUMMARY.md):")"
     fi
 }
 
@@ -1126,22 +1276,56 @@ prompt_panic_volume() {
     fi
 
     local -a labels=() paths=()
-    local vol ver label
+    typeset -A seen_vgroups=()
+    local vol ver label bus_tag vinfo vg_id
     for vol in /Volumes/*; do
         [[ -d "$vol" ]] || continue
         [[ "$vol" == "/Volumes/macOS Base System" ]] && continue
         # The running system shows up in /Volumes as a link to /
         [[ "${vol:A}" == "/" ]] && continue
-        # A data volume is collected together with its system volume, see collect_offline_target
-        [[ "$vol" == *" - Data" && -d "${vol% - Data}" && -f "${vol% - Data}/System/Library/CoreServices/SystemVersion.plist" ]] && continue
+        vinfo="$(/usr/sbin/diskutil info "$vol" 2>/dev/null || true)"
+        # Skip mounted disk images / OSInternal cryptex volumes
+        if print -r -- "$vinfo" | /usr/bin/grep -qE 'Protocol: +Disk Image|Media OS Use Only: +Yes'; then
+            continue
+        fi
+        # Deduplicate APFS System+Data pairs by APFS Volume Group (falling back to " - Data")
+        vg_id="$(print -r -- "$vinfo" | LC_ALL=C /usr/bin/awk -F': *' '/APFS Volume Group:/ {print $2; exit}')"
+        if [[ -n "$vg_id" ]]; then
+            if [[ -n "${seen_vgroups[$vg_id]:-}" ]]; then
+                continue
+            fi
+            if [[ ! -f "$vol/System/Library/CoreServices/SystemVersion.plist" ]]; then
+                resolve_apfs_volume_pair "$vol"
+                if [[ "$RESOLVED_SYS_ROOT" != "$vol" && -f "$RESOLVED_SYS_ROOT/System/Library/CoreServices/SystemVersion.plist" ]]; then
+                    continue
+                fi
+            fi
+            seen_vgroups[$vg_id]=1
+        elif [[ "$vol" == *" - Data" && -d "${vol% - Data}" && -f "${vol% - Data}/System/Library/CoreServices/SystemVersion.plist" ]]; then
+            continue
+        fi
+
+        bus_tag=""
+        if query_disk_metadata "$vol"; then
+            local loc_str="${EFI_META_LOC:-}"
+            local pro_str="${EFI_META_PROTO:-}"
+            if [[ -n "$loc_str" && -n "$pro_str" ]]; then
+                bus_tag=" — ${loc_str} ${pro_str}"
+            elif [[ -n "$loc_str$pro_str" ]]; then
+                bus_tag=" — ${loc_str}${pro_str}"
+            fi
+        fi
+
         if [[ -f "$vol/System/Library/CoreServices/SystemVersion.plist" ]]; then
             ver="$(plist_read_key "$vol/System/Library/CoreServices/SystemVersion.plist" "ProductVersion" || echo "unknown version")"
-            label="${vol:t} (macOS ${ver})"
+            label="${vol:t} (macOS ${ver}${bus_tag})"
+        elif [[ -d "$vol/macOS Install Data" ]]; then
+            label="${vol:t} (Stage 1/2 Install Data${bus_tag})"
         elif [[ -d "$vol/Library/Logs/DiagnosticReports" || -d "$vol/Users" ]]; then
-            label="${vol:t} (data volume)"
-        elif /usr/sbin/diskutil info "$vol" 2>/dev/null | /usr/bin/grep -qE 'Type \(Bundle\): +apfs|File System Personality: +APFS'; then
+            label="${vol:t} (data volume${bus_tag})"
+        elif print -r -- "$vinfo" | /usr/bin/grep -qE 'Type \(Bundle\): +apfs|File System Personality: +APFS'; then
             # An APFS volume without macOS, ie. an install that never finished: still worth a drive report
-            label="${vol:t} (APFS, no macOS found)"
+            label="${vol:t} (APFS, no macOS found${bus_tag})"
         else
             continue
         fi
@@ -1160,10 +1344,10 @@ prompt_panic_volume() {
     local skip_label="Don't know / skip"
     choices+=("$skip_label")
 
-    local title="BridgePatcher Diagnostics"
-    [[ $IS_RECOVERY -eq 1 ]] && title="BridgePatcher Diagnostics (Recovery)"
+    local title="PatchCraft Diagnostics"
+    [[ $IS_RECOVERY -eq 1 ]] && title="PatchCraft Diagnostics (Recovery)"
     local picked
-    picked="$(ui_choose_from_list "$title" "Which macOS install had the kernel panic? (Not listed? Mount it in Disk Utility first.)" "${choices[@]}")"
+    picked="$(ui_choose_from_list "$title" "Which macOS install are you troubleshooting? (Not listed? Mount/unlock it in Disk Utility first.)" "${choices[@]}")"
 
     local i
     for (( i = 1; i <= ${#labels[@]}; i++ )); do
@@ -1216,8 +1400,8 @@ With admin access, the collector will:
 - Mount unmounted EFI partitions read-only to copy sanitized config.plist & OpenCore logs (then unmount them back)
 - Capture kernel dmesg and protected /var/log entries
 
-If you click Skip, all standard hardware, BridgePatcher, crash, and unified logs are still collected."
-        if ui_ask_yes_no "BridgePatcher Diagnostics - Optional Admin Access" "$msg" "Grant Admin Access" "Skip"; then
+If you click Skip, all standard hardware, patcher, crash, and unified logs are still collected."
+        if ui_ask_yes_no "PatchCraft Diagnostics - Optional Admin Access" "$msg" "Grant Admin Access" "Skip"; then
             do_elevate=1
         else
             log_msg "User skipped admin elevation; continuing with unprivileged read-only capture."
@@ -1963,7 +2147,11 @@ collect_efi() {
             fi
             ((v_idx++))
             tag="vol_${v_idx}_$(print -r -- "${vol:t}" | /usr/bin/tr -cd 'A-Za-z0-9._-')"
-            capture_efi_tree_from "$vol" "$tag" "$STAGE_DIR/efi" || true
+            if capture_efi_tree_from "$vol" "$tag" "$STAGE_DIR/efi" "$vol_dev"; then
+                local mtag=""
+                query_disk_metadata "${vol_dev:-$vol}" && [[ -n "$EFI_META_TAG" ]] && mtag=" [${EFI_META_TAG}]"
+                print -r -- "Mounted volume ${vol_dev:-unknown}${mtag}: captured from $(sanitize_string "$vol")" >> "$STAGE_DIR/efi/efi_discovery.txt"
+            fi
         fi
     done
 
@@ -2183,11 +2371,10 @@ collect_installer_stage_state() {
     for vol_cand in /Volumes/*(/N); do
         [[ -d "$vol_cand/macOS Install Data" ]] && install_dirs+=("$vol_cand/macOS Install Data")
     done
-    if [[ -n "$TARGET_VOL" && -d "$TARGET_VOL/macOS Install Data" ]]; then
-        install_dirs+=("$TARGET_VOL/macOS Install Data")
-    fi
-    if [[ -n "$TARGET_VOL" && -d "${TARGET_VOL} - Data/macOS Install Data" ]]; then
-        install_dirs+=("${TARGET_VOL} - Data/macOS Install Data")
+    if [[ -n "$TARGET_VOL" && -d "$TARGET_VOL" ]]; then
+        resolve_apfs_volume_pair "$TARGET_VOL"
+        [[ -d "$RESOLVED_SYS_ROOT/macOS Install Data" ]] && install_dirs+=("$RESOLVED_SYS_ROOT/macOS Install Data")
+        [[ -d "$RESOLVED_DATA_ROOT/macOS Install Data" ]] && install_dirs+=("$RESOLVED_DATA_ROOT/macOS Install Data")
     fi
     typeset -U install_dirs
 
@@ -2231,7 +2418,52 @@ collect_installer_stage_state() {
         fi
     } | sanitize_text > "$STAGE_DIR/installer/install_data_inventory.txt"
 
-    record_section "installer_stage" "ok" "install_data_found=$INSTALLER_STAGE_DATA_FOUND files=$INSTALLER_LOG_COUNT"
+    # 4. Inspect attached USB / mounted macOS Installer volumes (metadata only; never copy DMGs/PKGs)
+    {
+        print -r -- "=== Attached macOS Installer Volumes ==="
+        local ivol app_cand iapp_ver iapp_build ss_dmg esd_dmg bs_dmg whole_efi
+        local -a found_installers=()
+        for ivol in /Volumes/*(/N); do
+            [[ "${ivol:A}" == "/" || "$ivol" == "/Volumes/macOS Base System" ]] && continue
+            local -a iapps=("$ivol"/Install\ macOS*.app(/N))
+            if (( ${#iapps} == 0 )) && [[ ! -f "$ivol/.IAPhysicalMedia" ]]; then
+                continue
+            fi
+            found_installers+=("$ivol")
+            ((INSTALLER_USB_COUNT++))
+            query_disk_metadata "$ivol" || true
+            print -r -- ""
+            print -r -- "--- Installer Volume: ${ivol:t} ---"
+            print -r -- "Mount Point: $ivol"
+            print -r -- "Device Identifier: ${EFI_META_DEV:-unknown}"
+            print -r -- "Device Location: ${EFI_META_LOC:-unknown}"
+            print -r -- "Protocol: ${EFI_META_PROTO:-unknown}"
+            print -r -- "Media Name: ${EFI_META_MEDIA:-unknown}"
+            if [[ -n "$EFI_META_WHOLE" ]]; then
+                whole_efi="$(/usr/sbin/diskutil list "$EFI_META_WHOLE" 2>/dev/null | LC_ALL=C /usr/bin/awk '/^[[:space:]]*[0-9]+:[[:space:]]+EFI[[:space:]]/ {print $NF; exit}')"
+                print -r -- "Companion EFI Partition: ${whole_efi:-none}"
+            fi
+            if [[ -f "$ivol/.IAPhysicalMedia" ]]; then
+                print -r -- ".IAPhysicalMedia: present"
+            fi
+            for app_cand in "${iapps[@]}"; do
+                iapp_ver="$(plist_read_key "$app_cand/Contents/Info.plist" "CFBundleShortVersionString" || echo "unknown")"
+                iapp_build="$(plist_read_key "$app_cand/Contents/Info.plist" "CFBundleVersion" || echo "unknown")"
+                print -r -- "Installer App: ${app_cand:t} (version ${iapp_ver}, build ${iapp_build})"
+                ss_dmg="$app_cand/Contents/SharedSupport/SharedSupport.dmg"
+                esd_dmg="$app_cand/Contents/SharedSupport/InstallESD.dmg"
+                bs_dmg="$app_cand/Contents/SharedSupport/BaseSystem.dmg"
+                [[ -f "$ss_dmg" ]] && print -r -- "  SharedSupport.dmg: $(/usr/bin/stat -f%z "$ss_dmg" 2>/dev/null || echo 0) bytes"
+                [[ -f "$esd_dmg" ]] && print -r -- "  InstallESD.dmg: $(/usr/bin/stat -f%z "$esd_dmg" 2>/dev/null || echo 0) bytes"
+                [[ -f "$bs_dmg" ]] && print -r -- "  BaseSystem.dmg: $(/usr/bin/stat -f%z "$bs_dmg" 2>/dev/null || echo 0) bytes"
+            done
+        done
+        if (( ${#found_installers} == 0 )); then
+            print -r -- "No mounted macOS Installer volumes found."
+        fi
+    } | sanitize_text > "$STAGE_DIR/installer/usb_installers.txt"
+
+    record_section "installer_stage" "ok" "install_data_found=$INSTALLER_STAGE_DATA_FOUND usb_installers=$INSTALLER_USB_COUNT files=$INSTALLER_LOG_COUNT"
 }
 
 collect_offline_target() {
@@ -2246,13 +2478,9 @@ collect_offline_target() {
     log_msg "Collecting diagnostics from offline target volume: $TARGET_VOL"
     /bin/mkdir -p "$STAGE_DIR/offline_target/patcher_logs" "$STAGE_DIR/offline_target/diagnostic_reports" "$STAGE_DIR/offline_target/var_log"
 
-    local sys_root="$TARGET_VOL"
-    local data_root="$TARGET_VOL"
-    if [[ -d "${TARGET_VOL} - Data" ]]; then
-        data_root="${TARGET_VOL} - Data"
-    elif [[ "$TARGET_VOL" == *" - Data" && -d "${TARGET_VOL% - Data}" ]]; then
-        sys_root="${TARGET_VOL% - Data}"
-    fi
+    resolve_apfs_volume_pair "$TARGET_VOL"
+    local sys_root="$RESOLVED_SYS_ROOT"
+    local data_root="$RESOLVED_DATA_ROOT"
 
     local off_manifest
     off_manifest="$(root_patch_manifest_of "$sys_root" || echo "")"
@@ -2261,6 +2489,11 @@ collect_offline_target() {
     {
         print -r -- "Target System Root: $sys_root"
         print -r -- "Target Data Root:   $data_root"
+        [[ -n "$RESOLVED_CONTAINER" ]] && print -r -- "APFS Container:     $RESOLVED_CONTAINER"
+        [[ -n "$RESOLVED_VOL_GROUP" ]] && print -r -- "APFS Volume Group:  $RESOLVED_VOL_GROUP"
+        [[ -n "$RESOLVED_DEVICE_LOC" ]] && print -r -- "Device Location:    $RESOLVED_DEVICE_LOC"
+        [[ -n "$RESOLVED_BUS_PROTOCOL" ]] && print -r -- "Bus Protocol:       $RESOLVED_BUS_PROTOCOL"
+        [[ -n "$RESOLVED_MEDIA_NAME" ]] && print -r -- "Media Name:         $RESOLVED_MEDIA_NAME"
         print -r -- ""
         print -r -- "=== Target SystemVersion.plist ==="
         if [[ -f "$sys_root/System/Library/CoreServices/SystemVersion.plist" ]]; then
@@ -2601,7 +2834,7 @@ generate_summary_and_manifest() {
         print -r -- "- Kernel panics & crash reports ($PANIC_COUNT), /var/log ($VAR_LOG_COUNT): \`logs/\`"
         print -r -- "- Unified logs (filtered + full plain text): \`logs/unified_filtered/\`, \`logs/unified_full/\`"
         print -r -- "- T2 bridge info & panic signatures: \`t2/\`, ARV & boot signals: \`system/t2_arv_status.txt\`, \`system/t2_boot_signals.txt\`, T2/SEP unified log slice: \`logs/unified_filtered/t2_sep_bridge.log\`"
-        print -r -- "- Stage 1 / Stage 2 installer & Update Assistant diagnostics (install data found: $INSTALLER_STAGE_DATA_FOUND, files: $INSTALLER_LOG_COUNT): \`installer/\`, \`logs/unified_filtered/installer_and_msu.log\`"
+        print -r -- "- Stage 1 / Stage 2 installer & Update Assistant diagnostics (install data found: $INSTALLER_STAGE_DATA_FOUND, USB installers: $INSTALLER_USB_COUNT, files: $INSTALLER_LOG_COUNT): \`installer/\`, \`logs/unified_filtered/installer_and_msu.log\`"
         print -r -- "- Screenshots ($SCREENSHOT_COUNT captured, $ATTACHED_COUNT attached): \`screenshots/\`"
         print -r -- ""
         print -r -- "## Automatic Privacy Redaction"
@@ -2694,6 +2927,7 @@ generate_summary_and_manifest() {
         print -r -- "  },"
         print -r -- "  \"installer\": {"
         print -r -- "    \"install_data_found\": $([[ $INSTALLER_STAGE_DATA_FOUND -eq 1 ]] && echo true || echo false),"
+        print -r -- "    \"usb_installers_found\": $INSTALLER_USB_COUNT,"
         print -r -- "    \"files_captured\": $INSTALLER_LOG_COUNT"
         print -r -- "  },"
         print -r -- "  \"redaction\": {"

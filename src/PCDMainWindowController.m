@@ -4,11 +4,14 @@
 @interface PCDMainWindowController ()
 @property (nonatomic, strong) PCDDiagnosticsRunner *runner;
 @property (nonatomic, strong) NSMutableArray<NSString *> *attachedFiles;
+@property (nonatomic, copy) NSArray<PCDTargetVolume *> *targetVolumes;
 @property (nonatomic, copy) NSString *outputDirectory;
 @property (nonatomic, copy, nullable) NSString *lastOutputPath;
 @property (nonatomic, assign) BOOL isBusy;
 
 @property (nonatomic, strong) NSPopUpButton *stagePopup;
+@property (nonatomic, strong) NSPopUpButton *targetVolumePopup;
+@property (nonatomic, strong) NSButton *refreshVolumesButton;
 @property (nonatomic, strong) NSTextField *noteField;
 @property (nonatomic, strong) NSTextField *outputField;
 @property (nonatomic, strong) NSButton *chooseOutputButton;
@@ -33,24 +36,33 @@
 @implementation PCDMainWindowController
 
 - (instancetype)init {
-    NSRect frame = NSMakeRect(0, 0, 680, 620);
+    NSRect frame = NSMakeRect(0, 0, 700, 660);
     NSWindowStyleMask mask = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
     NSWindow *window = [[NSWindow alloc] initWithContentRect:frame
                                                    styleMask:mask
                                                      backing:NSBackingStoreBuffered
                                                        defer:NO];
     window.title = @"PatchCraft Diagnostics";
-    window.minSize = NSMakeSize(600, 520);
+    window.minSize = NSMakeSize(620, 560);
     [window center];
 
     self = [super initWithWindow:window];
     if (self) {
         _runner = [[PCDDiagnosticsRunner alloc] init];
         _attachedFiles = [NSMutableArray array];
+        _targetVolumes = @[];
         _outputDirectory = [PCDDiagnosticsRunner defaultOutputDirectory];
         [self buildUI];
+        [self refreshTargetVolumes];
+        NSNotificationCenter *wsNC = [NSWorkspace sharedWorkspace].notificationCenter;
+        [wsNC addObserver:self selector:@selector(onWorkspaceVolumeChanged:) name:NSWorkspaceDidMountNotification object:nil];
+        [wsNC addObserver:self selector:@selector(onWorkspaceVolumeChanged:) name:NSWorkspaceDidUnmountNotification object:nil];
     }
     return self;
+}
+
+- (void)dealloc {
+    [[NSWorkspace sharedWorkspace].notificationCenter removeObserver:self];
 }
 
 - (NSTextField *)makeLabel:(NSString *)text font:(NSFont *)font color:(NSColor *)color {
@@ -89,6 +101,17 @@
     self.stagePopup = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
     self.stagePopup.translatesAutoresizingMaskIntoConstraints = NO;
     [self.stagePopup addItemsWithTitles:[PCDDiagnosticsRunner diagnosticStages]];
+
+    NSTextField *targetTitle = [self makeLabel:@"Target Volume:" font:[NSFont systemFontOfSize:12 weight:NSFontWeightMedium] color:NSColor.labelColor];
+    self.targetVolumePopup = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    self.targetVolumePopup.autoenablesItems = NO;
+    self.targetVolumePopup.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.targetVolumePopup setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [self.targetVolumePopup addItemWithTitle:@"Current macOS (this boot) — scanning volumes..."];
+    self.refreshVolumesButton = [NSButton buttonWithTitle:@"Refresh" target:self action:@selector(onRefreshVolumes:)];
+    self.refreshVolumesButton.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.refreshVolumesButton setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [self.refreshVolumesButton setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
 
     NSTextField *noteTitle = [self makeLabel:@"Short Note:" font:[NSFont systemFontOfSize:12 weight:NSFontWeightMedium] color:NSColor.labelColor];
     self.noteField = [[NSTextField alloc] initWithFrame:NSZeroRect];
@@ -177,6 +200,7 @@
     NSArray<NSView *> *allViews = @[
         titleLabel, hostLabel,
         stageTitle, self.stagePopup,
+        targetTitle, self.targetVolumePopup, self.refreshVolumesButton,
         noteTitle, self.noteField,
         outTitle, self.outputField, self.chooseOutputButton,
         attachTitle, self.attachLabel, self.attachButton, self.clearAttachButton,
@@ -208,8 +232,18 @@
         [self.stagePopup.leadingAnchor constraintEqualToAnchor:stageTitle.trailingAnchor constant:8],
         [self.stagePopup.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-pad],
 
+        // Target volume row
+        [targetTitle.topAnchor constraintEqualToAnchor:stageTitle.bottomAnchor constant:14],
+        [targetTitle.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:pad],
+        [targetTitle.widthAnchor constraintEqualToConstant:labelW],
+        [self.targetVolumePopup.centerYAnchor constraintEqualToAnchor:targetTitle.centerYAnchor],
+        [self.targetVolumePopup.leadingAnchor constraintEqualToAnchor:targetTitle.trailingAnchor constant:8],
+        [self.refreshVolumesButton.centerYAnchor constraintEqualToAnchor:targetTitle.centerYAnchor],
+        [self.refreshVolumesButton.leadingAnchor constraintEqualToAnchor:self.targetVolumePopup.trailingAnchor constant:8],
+        [self.refreshVolumesButton.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-pad],
+
         // Note row
-        [noteTitle.topAnchor constraintEqualToAnchor:stageTitle.bottomAnchor constant:14],
+        [noteTitle.topAnchor constraintEqualToAnchor:targetTitle.bottomAnchor constant:14],
         [noteTitle.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:pad],
         [noteTitle.widthAnchor constraintEqualToConstant:labelW],
         [self.noteField.centerYAnchor constraintEqualToAnchor:noteTitle.centerYAnchor],
@@ -294,6 +328,12 @@
     }
 
     [self.logsMenuButton.menu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *diskUtilItem = [[NSMenuItem alloc] initWithTitle:@"Open Disk Utility..."
+                                                          action:@selector(onOpenDiskUtility:)
+                                                   keyEquivalent:@""];
+    diskUtilItem.target = self;
+    [self.logsMenuButton.menu addItem:diskUtilItem];
+
     NSMenuItem *exportItem = [[NSMenuItem alloc] initWithTitle:@"Export Collector Script for Recovery..."
                                                         action:@selector(triggerExportRecoveryScript:)
                                                  keyEquivalent:@""];
@@ -301,9 +341,74 @@
     [self.logsMenuButton.menu addItem:exportItem];
 }
 
+- (void)refreshTargetVolumes {
+    NSString *prevMount = nil;
+    NSInteger selIdx = self.targetVolumePopup.indexOfSelectedItem;
+    if (selIdx >= 0 && (NSUInteger)selIdx < self.targetVolumes.count) {
+        prevMount = self.targetVolumes[(NSUInteger)selIdx].mountPath;
+    }
+
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSArray<PCDTargetVolume *> *discovered = [PCDDiagnosticsRunner discoverTargetVolumes];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) {
+                return;
+            }
+            strongSelf.targetVolumes = discovered;
+            [strongSelf.targetVolumePopup removeAllItems];
+            NSInteger restoreIdx = 0;
+            NSInteger idx = 0;
+            for (PCDTargetVolume *vol in discovered) {
+                NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:vol.displayTitle action:nil keyEquivalent:@""];
+                item.enabled = vol.isSelectable;
+                item.representedObject = vol;
+                [strongSelf.targetVolumePopup.menu addItem:item];
+                if (prevMount.length > 0 && vol.isSelectable && [vol.mountPath isEqualToString:prevMount]) {
+                    restoreIdx = idx;
+                }
+                idx++;
+            }
+            if (strongSelf.targetVolumePopup.numberOfItems > 0) {
+                [strongSelf.targetVolumePopup selectItemAtIndex:restoreIdx];
+            }
+        });
+    });
+}
+
+- (void)onRefreshVolumes:(id)sender {
+    (void)sender;
+    [self refreshTargetVolumes];
+}
+
+- (void)onWorkspaceVolumeChanged:(NSNotification *)notification {
+    (void)notification;
+    if (!self.isBusy) {
+        [self refreshTargetVolumes];
+    }
+}
+
+- (void)onOpenDiskUtility:(id)sender {
+    (void)sender;
+    NSArray<NSString *> *paths = @[
+        @"/System/Applications/Utilities/Disk Utility.app",
+        @"/Applications/Utilities/Disk Utility.app",
+    ];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *path in paths) {
+        if ([fm fileExistsAtPath:path]) {
+            [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:path]];
+            return;
+        }
+    }
+}
+
 - (void)setBusy:(BOOL)busy status:(NSString *)status completedOK:(BOOL)completedOK {
     self.isBusy = busy;
     self.stagePopup.enabled = !busy;
+    self.targetVolumePopup.enabled = !busy;
+    self.refreshVolumesButton.enabled = !busy;
     self.noteField.enabled = !busy;
     self.chooseOutputButton.enabled = !busy;
     self.attachButton.enabled = !busy;
@@ -456,6 +561,13 @@
     opts.stage = self.stagePopup.titleOfSelectedItem ?: @"";
     opts.note = self.noteField.stringValue ?: @"";
     opts.outputDirectory = self.outputDirectory;
+    NSInteger volIdx = self.targetVolumePopup.indexOfSelectedItem;
+    if (volIdx >= 0 && (NSUInteger)volIdx < self.targetVolumes.count) {
+        PCDTargetVolume *selectedVol = self.targetVolumes[(NSUInteger)volIdx];
+        if (!selectedVol.isCurrentBoot && selectedVol.isSelectable && selectedVol.mountPath.length > 0) {
+            opts.targetVolume = selectedVol.mountPath;
+        }
+    }
     opts.attachments = [self.attachedFiles copy];
     opts.elevate = (self.adminCheckbox.state == NSControlStateValueOn);
     opts.skipUnifiedLog = (self.skipUnifiedCheckbox.state == NSControlStateValueOn);

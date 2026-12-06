@@ -8,14 +8,14 @@ Built with Objective-C and AppKit (`Universal2`: `x86_64` + `arm64`, macOS 10.13
 
 - **Native macOS GUI (`PatchCraft Diagnostics.app`)**:
   - Live progress streaming and indeterminate progress bar during both unprivileged and elevated (`with administrator privileges`) captures.
-  - Stage selector (including Stage 1 installer, Stage 2 `macOS Update Assistant`, and T2 SEP / AppleKeyStore / bridgeOS hangs), short note, custom output folder, and screenshot/photo attachments.
+  - Stage selector (including Stage 1 installer, Stage 2 `macOS Update Assistant`, and T2 SEP / AppleKeyStore / bridgeOS hangs), **Target Volume** picker for multi-container APFS and external USB installs (auto-refreshing on mount/unmount, pairing APFS System + Data volumes by Volume Group UUID, and flagging locked/unmounted FileVault volumes and auto-captured USB installer media), short note, custom output folder, and screenshot/photo attachments.
   - **Pull OpenCore Logs**: archives `opencore-*.txt` and `Lilu_*.txt` from mounted and (optionally) temporarily read-only-mounted EFI partitions into `~/Library/Logs/PatchCraft/Diagnostics/opencore-logs/`.
-  - **Logs & Tools menu**: one-click shortcuts to BridgePatcher logs, OCLP logs, archived OpenCore boot logs, `/var/log`, DiagnosticReports, and **Export Collector Script for Recovery...** to copy the standalone `.command` onto a USB drive.
+  - **Logs & Tools menu**: one-click shortcuts to BridgePatcher logs, OCLP logs, archived OpenCore boot logs, `/var/log`, DiagnosticReports, **Open Disk Utility...**, and **Export Collector Script for Recovery...** to copy the standalone `.command` onto a USB drive.
 - **Standalone RecoveryOS & CLI Collector (`collector/Collect-PatchCraft-Diagnostics.command`)**:
   - Hardware & sanitized IORegistry dumps (PCI, DeviceTree, USB controllers/devices, graphics, audio/network, T2/iBridge/SEP/BridgeAudio).
   - OS, SIP, Authenticated Root, FileVault, Gatekeeper, NVRAM, `t2_arv_status.txt` (T2 `HardwareModel`, `AppleSecureBootPolicy`, `IODeviceTree:/chosen`, `IODeviceTree:/efi/platform` `apple-coprocessor-version`, live and read-only all-APFS `Preboot` `OS.dmg.root_hash.*.im4m` manifests, `boot.efi` `SBGMFNS` pattern check), decoded `aapl,panic-info`, and `t2_boot_signals.txt`.
-  - Stage 1 and Stage 2 installer diagnostics (`macOS Install Data` listings and sanitized small logs/plists, OTA/installer NVRAM variables, live RecoveryOS `/var/log/install.log`, and `logs/unified_filtered/installer_and_msu.log`).
-  - T2 security snapshot (`SPiBridgeDataType`, Find My Mac & Activation Lock status, parsed `.panic`/`.ips` signatures) and offline panic-volume drive/APFS/crypto-user reports.
+  - Stage 1 and Stage 2 installer diagnostics (`macOS Install Data` listings and sanitized small logs/plists, attached USB macOS installer volume summaries, OTA/installer NVRAM variables, live RecoveryOS `/var/log/install.log`, and `logs/unified_filtered/installer_and_msu.log`).
+  - All-disk EFI scanning tagged with Internal vs External/USB bus and media metadata, plus T2 security snapshot (`SPiBridgeDataType`, Find My Mac & Activation Lock status, parsed `.panic`/`.ips` signatures) and APFS Volume Group-aware offline target volume reports.
   - Automatic zip splitting at 24 MB for easy upload.
 - **Maintainer Triage CLI (`tools/triage_bundle.py`)**:
   - Summarizes `.zip` bundles (including split parts) or directories without manual extraction, supports `--json`, `--grep`, `--usb-out`, and `--check-redaction`.

@@ -47,6 +47,23 @@ static const unsigned long long kPCDMaxOpenCoreLogBytes = 10ULL * 1024ULL * 1024
 @implementation PCDLogLocation
 @end
 
+@implementation PCDTargetVolume
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _displayTitle = @"";
+        _deviceIdentifier = @"";
+        _containerIdentifier = @"";
+        _volumeGroupUUID = @"";
+        _busProtocol = @"";
+        _macOSVersion = @"";
+    }
+    return self;
+}
+
+@end
+
 @implementation PCDDiagnosticsRunner
 
 + (NSArray<NSString *> *)diagnosticStages {
@@ -167,6 +184,601 @@ static const unsigned long long kPCDMaxOpenCoreLogBytes = 10ULL * 1024ULL * 1024
         [result addObject:loc];
     }
     return result;
+}
+
++ (nullable NSDictionary *)runDiskutilPlistWithArguments:(NSArray<NSString *> *)arguments {
+    NSTask *task = [[NSTask alloc] init];
+    task.launchPath = @"/usr/sbin/diskutil";
+    task.arguments = arguments;
+    NSPipe *outPipe = [NSPipe pipe];
+    NSPipe *errPipe = [NSPipe pipe];
+    task.standardOutput = outPipe;
+    task.standardError = errPipe;
+
+    @try {
+        [task launch];
+    } @catch (NSException *ex) {
+        (void)ex;
+        return nil;
+    }
+
+    NSData *data = [outPipe.fileHandleForReading readDataToEndOfFile];
+    [task waitUntilExit];
+    if (task.terminationStatus != 0 || data.length == 0) {
+        return nil;
+    }
+    id parsed = [NSPropertyListSerialization propertyListWithData:data
+                                                          options:NSPropertyListImmutable
+                                                           format:NULL
+                                                            error:NULL];
+    return [parsed isKindOfClass:[NSDictionary class]] ? (NSDictionary *)parsed : nil;
+}
+
++ (NSString *)stringValueForKey:(NSString *)key inDict:(nullable NSDictionary *)dict {
+    if (![dict isKindOfClass:[NSDictionary class]]) {
+        return @"";
+    }
+    id val = dict[key];
+    return [val isKindOfClass:[NSString class]] ? (NSString *)val : @"";
+}
+
++ (BOOL)boolValueForKey:(NSString *)key inDict:(nullable NSDictionary *)dict defaultValue:(BOOL)defVal {
+    if (![dict isKindOfClass:[NSDictionary class]]) {
+        return defVal;
+    }
+    id val = dict[key];
+    if ([val respondsToSelector:@selector(boolValue)]) {
+        return [val boolValue];
+    }
+    return defVal;
+}
+
++ (NSString *)macOSVersionAtMountPath:(nullable NSString *)mountPath {
+    if (mountPath.length == 0) {
+        return @"";
+    }
+    NSString *svPath = [mountPath stringByAppendingPathComponent:@"System/Library/CoreServices/SystemVersion.plist"];
+    NSDictionary *plist = [NSDictionary dictionaryWithContentsOfFile:svPath];
+    if (![plist isKindOfClass:[NSDictionary class]]) {
+        return @"";
+    }
+    NSString *ver = [self stringValueForKey:@"ProductVersion" inDict:plist];
+    NSString *build = [self stringValueForKey:@"ProductBuildVersion" inDict:plist];
+    if (ver.length > 0 && build.length > 0) {
+        return [NSString stringWithFormat:@"%@ (%@)", ver, build];
+    }
+    return ver;
+}
+
++ (BOOL)hasInstallDataAtMountPath:(nullable NSString *)mountPath {
+    if (mountPath.length == 0) {
+        return NO;
+    }
+    NSString *installDir = [mountPath stringByAppendingPathComponent:@"macOS Install Data"];
+    BOOL isDir = NO;
+    return [[NSFileManager defaultManager] fileExistsAtPath:installDir isDirectory:&isDir] && isDir;
+}
+
++ (BOOL)hasInstallerAppAtMountPath:(nullable NSString *)mountPath {
+    if (mountPath.length == 0) {
+        return NO;
+    }
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *iaMarker = [mountPath stringByAppendingPathComponent:@".IAPhysicalMedia"];
+    if ([fm fileExistsAtPath:iaMarker]) {
+        return YES;
+    }
+    NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:mountPath error:nil];
+    for (NSString *entry in entries) {
+        if ([entry hasPrefix:@"Install macOS"] && [entry hasSuffix:@".app"]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
++ (NSString *)busTagForInternal:(BOOL)isInternal protocol:(NSString *)protocol {
+    if (!isInternal) {
+        if (protocol.length > 0 && ![protocol isEqualToString:@"Generic"]) {
+            if ([protocol isEqualToString:@"USB"]) {
+                return @"USB";
+            }
+            return [NSString stringWithFormat:@"External %@", protocol];
+        }
+        return @"External";
+    }
+    if (protocol.length > 0 && ![protocol isEqualToString:@"Generic"]) {
+        return [NSString stringWithFormat:@"Internal %@", protocol];
+    }
+    return @"Internal";
+}
+
++ (BOOL)isExcludedAPFSRole:(NSArray *)roles {
+    static NSSet<NSString *> *excluded = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        excluded = [NSSet setWithArray:@[
+            @"Preboot", @"Recovery", @"VM", @"Update", @"xART",
+            @"Hardware", @"iSCPreboot", @"Baseband Data", @"Backup",
+            @"Installer", @"Enterprise", @"Sidecar", @"Diagnostics",
+        ]];
+    });
+    if (![roles isKindOfClass:[NSArray class]]) {
+        return NO;
+    }
+    for (id role in roles) {
+        if ([role isKindOfClass:[NSString class]] && [excluded containsObject:role]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
++ (NSArray<PCDTargetVolume *> *)parseTargetVolumesFromDiskListPlist:(nullable NSDictionary *)diskList
+                                                      apfsListPlist:(nullable NSDictionary *)apfsList
+                                                  volumeGroupsPlist:(nullable NSDictionary *)volGroups
+                                                   diskInfoByDevice:(NSDictionary<NSString *, NSDictionary *> *)diskInfoByDevice
+                                                       bootRootPath:(NSString *)bootRootPath {
+    NSMutableArray<PCDTargetVolume *> *results = [NSMutableArray array];
+
+    PCDTargetVolume *currentItem = [[PCDTargetVolume alloc] init];
+    currentItem.displayTitle = @"Current macOS (this boot) — all EFIs & Preboots auto-scanned";
+    currentItem.isCurrentBoot = YES;
+    currentItem.isSelectable = YES;
+    currentItem.isMounted = YES;
+    currentItem.mountPath = nil;
+    [results addObject:currentItem];
+
+    NSMutableDictionary<NSString *, NSDictionary *> *diskListEntryByDev = [NSMutableDictionary dictionary];
+    NSMutableSet<NSString *> *bootDevices = [NSMutableSet set];
+    NSMutableSet<NSString *> *bootGroupUUIDs = [NSMutableSet set];
+
+    NSArray *allDisks = [diskList[@"AllDisksAndPartitions"] isKindOfClass:[NSArray class]]
+        ? (NSArray *)diskList[@"AllDisksAndPartitions"] : @[];
+    for (id diskObj in allDisks) {
+        if (![diskObj isKindOfClass:[NSDictionary class]]) {
+            continue;
+        }
+        NSDictionary *diskDict = (NSDictionary *)diskObj;
+        NSString *wholeId = [self stringValueForKey:@"DeviceIdentifier" inDict:diskDict];
+        if (wholeId.length > 0) {
+            diskListEntryByDev[wholeId] = diskDict;
+        }
+        for (NSString *childKey in @[@"Partitions", @"APFSVolumes"]) {
+            NSArray *children = [diskDict[childKey] isKindOfClass:[NSArray class]] ? (NSArray *)diskDict[childKey] : @[];
+            for (id childObj in children) {
+                if (![childObj isKindOfClass:[NSDictionary class]]) {
+                    continue;
+                }
+                NSDictionary *child = (NSDictionary *)childObj;
+                NSString *cid = [self stringValueForKey:@"DeviceIdentifier" inDict:child];
+                if (cid.length == 0) {
+                    continue;
+                }
+                diskListEntryByDev[cid] = child;
+                NSString *mp = [self stringValueForKey:@"MountPoint" inDict:child];
+                if ([mp isEqualToString:bootRootPath] || [mp isEqualToString:@"/System/Volumes/Data"]) {
+                    [bootDevices addObject:cid];
+                }
+                NSArray *snaps = [child[@"MountedSnapshots"] isKindOfClass:[NSArray class]] ? (NSArray *)child[@"MountedSnapshots"] : @[];
+                for (id sObj in snaps) {
+                    if ([sObj isKindOfClass:[NSDictionary class]]) {
+                        NSString *smp = [self stringValueForKey:@"SnapshotMountPoint" inDict:(NSDictionary *)sObj];
+                        if ([smp isEqualToString:bootRootPath]) {
+                            [bootDevices addObject:cid];
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for (NSString *bdev in bootDevices) {
+        NSString *gid = [self stringValueForKey:@"APFSVolumeGroupID" inDict:diskInfoByDevice[bdev]];
+        if (gid.length > 0) {
+            [bootGroupUUIDs addObject:gid];
+        }
+    }
+
+    NSMutableDictionary<NSString *, NSMutableArray<NSDictionary *> *> *groupsByContainer = [NSMutableDictionary dictionary];
+    NSArray *vgContainers = [volGroups[@"Containers"] isKindOfClass:[NSArray class]] ? (NSArray *)volGroups[@"Containers"] : @[];
+    for (id cObj in vgContainers) {
+        if (![cObj isKindOfClass:[NSDictionary class]]) {
+            continue;
+        }
+        NSDictionary *cDict = (NSDictionary *)cObj;
+        NSString *cref = [self stringValueForKey:@"ContainerReference" inDict:cDict];
+        NSArray *groups = [cDict[@"VolumeGroups"] isKindOfClass:[NSArray class]] ? (NSArray *)cDict[@"VolumeGroups"] : @[];
+        if (cref.length == 0) {
+            continue;
+        }
+        NSMutableArray<NSDictionary *> *arr = [NSMutableArray array];
+        for (id gObj in groups) {
+            if (![gObj isKindOfClass:[NSDictionary class]]) {
+                continue;
+            }
+            NSDictionary *gDict = (NSDictionary *)gObj;
+            NSString *guuid = [self stringValueForKey:@"APFSVolumeGroupUUID" inDict:gDict];
+            NSArray *gVols = [gDict[@"Volumes"] isKindOfClass:[NSArray class]] ? (NSArray *)gDict[@"Volumes"] : @[];
+            for (id gv in gVols) {
+                if ([gv isKindOfClass:[NSDictionary class]]) {
+                    NSString *gdev = [self stringValueForKey:@"DeviceIdentifier" inDict:(NSDictionary *)gv];
+                    if ([bootDevices containsObject:gdev] && guuid.length > 0) {
+                        [bootGroupUUIDs addObject:guuid];
+                    }
+                }
+            }
+            [arr addObject:gDict];
+        }
+        groupsByContainer[cref] = arr;
+    }
+
+    NSMutableSet<NSString *> *handledDevices = [NSMutableSet set];
+    NSMutableSet<NSString *> *handledMountPaths = [NSMutableSet set];
+
+    // 1. APFS containers (grouped System+Data pairs first, then standalone APFS volumes)
+    NSArray *apfsContainers = [apfsList[@"Containers"] isKindOfClass:[NSArray class]] ? (NSArray *)apfsList[@"Containers"] : @[];
+    for (id cObj in apfsContainers) {
+        if (![cObj isKindOfClass:[NSDictionary class]]) {
+            continue;
+        }
+        NSDictionary *container = (NSDictionary *)cObj;
+        NSString *cref = [self stringValueForKey:@"ContainerReference" inDict:container];
+        if (cref.length == 0) {
+            continue;
+        }
+        NSDictionary *cInfo = diskInfoByDevice[cref];
+        NSString *physStore = [self stringValueForKey:@"DesignatedPhysicalStore" inDict:container];
+        NSDictionary *physInfo = physStore.length > 0 ? diskInfoByDevice[physStore] : nil;
+
+        NSString *busProto = [self stringValueForKey:@"BusProtocol" inDict:cInfo];
+        if (busProto.length == 0) {
+            busProto = [self stringValueForKey:@"BusProtocol" inDict:physInfo];
+        }
+        BOOL osInternal = [self boolValueForKey:@"OSInternalMedia" inDict:cInfo defaultValue:NO]
+            || [self boolValueForKey:@"OSInternalMedia" inDict:physInfo defaultValue:NO]
+            || [self boolValueForKey:@"OSInternal" inDict:diskListEntryByDev[cref] defaultValue:NO];
+        if ([busProto isEqualToString:@"Disk Image"] || osInternal) {
+            continue;
+        }
+        BOOL isInternal = [self boolValueForKey:@"Internal" inDict:cInfo
+                                   defaultValue:[self boolValueForKey:@"Internal" inDict:physInfo defaultValue:YES]];
+        NSString *busTag = [self busTagForInternal:isInternal protocol:busProto];
+
+        NSMutableDictionary<NSString *, NSDictionary *> *apfsVolByDev = [NSMutableDictionary dictionary];
+        NSArray *cVols = [container[@"Volumes"] isKindOfClass:[NSArray class]] ? (NSArray *)container[@"Volumes"] : @[];
+        for (id vObj in cVols) {
+            if ([vObj isKindOfClass:[NSDictionary class]]) {
+                NSString *vdev = [self stringValueForKey:@"DeviceIdentifier" inDict:(NSDictionary *)vObj];
+                if (vdev.length > 0) {
+                    apfsVolByDev[vdev] = (NSDictionary *)vObj;
+                }
+            }
+        }
+
+        // 1a. Volume Groups in this container
+        for (NSDictionary *gDict in groupsByContainer[cref] ?: @[]) {
+            NSString *guuid = [self stringValueForKey:@"APFSVolumeGroupUUID" inDict:gDict];
+            NSString *sysDev = @"";
+            NSString *dataDev = @"";
+            NSArray *gVols = [gDict[@"Volumes"] isKindOfClass:[NSArray class]] ? (NSArray *)gDict[@"Volumes"] : @[];
+            for (id gv in gVols) {
+                if (![gv isKindOfClass:[NSDictionary class]]) {
+                    continue;
+                }
+                NSString *role = [self stringValueForKey:@"Role" inDict:(NSDictionary *)gv];
+                NSString *gdev = [self stringValueForKey:@"DeviceIdentifier" inDict:(NSDictionary *)gv];
+                if (gdev.length == 0) {
+                    continue;
+                }
+                [handledDevices addObject:gdev];
+                if ([role isEqualToString:@"System"]) {
+                    sysDev = gdev;
+                } else if ([role isEqualToString:@"Data"]) {
+                    dataDev = gdev;
+                }
+            }
+            if (guuid.length > 0 && [bootGroupUUIDs containsObject:guuid]) {
+                continue;
+            }
+            if ((sysDev.length > 0 && [bootDevices containsObject:sysDev]) ||
+                (dataDev.length > 0 && [bootDevices containsObject:dataDev])) {
+                continue;
+            }
+
+            NSString *primaryDev = sysDev.length > 0 ? sysDev : dataDev;
+            if (primaryDev.length == 0) {
+                continue;
+            }
+            NSDictionary *sysApfs = sysDev.length > 0 ? apfsVolByDev[sysDev] : nil;
+            NSDictionary *dataApfs = dataDev.length > 0 ? apfsVolByDev[dataDev] : nil;
+
+            NSString *sysMount = [self stringValueForKey:@"MountPoint" inDict:diskListEntryByDev[sysDev]];
+            if (sysMount.length == 0) {
+                sysMount = [self stringValueForKey:@"MountPoint" inDict:diskInfoByDevice[sysDev]];
+            }
+            NSString *dataMount = [self stringValueForKey:@"MountPoint" inDict:diskListEntryByDev[dataDev]];
+            if (dataMount.length == 0) {
+                dataMount = [self stringValueForKey:@"MountPoint" inDict:diskInfoByDevice[dataDev]];
+            }
+
+            BOOL locked = [self boolValueForKey:@"Locked" inDict:sysApfs defaultValue:NO]
+                || [self boolValueForKey:@"Locked" inDict:dataApfs defaultValue:NO]
+                || [self boolValueForKey:@"Locked" inDict:diskInfoByDevice[sysDev] defaultValue:NO]
+                || [self boolValueForKey:@"Locked" inDict:diskInfoByDevice[dataDev] defaultValue:NO];
+
+            NSString *name = [self stringValueForKey:@"Name" inDict:sysApfs];
+            if (name.length == 0) {
+                name = [self stringValueForKey:@"Name" inDict:dataApfs];
+            }
+            if (name.length == 0) {
+                name = primaryDev;
+            }
+
+            NSString *effectiveMount = sysMount.length > 0 ? sysMount : dataMount;
+            NSString *ver = [self macOSVersionAtMountPath:sysMount];
+            BOOL hasInstallData = [self hasInstallDataAtMountPath:sysMount] || [self hasInstallDataAtMountPath:dataMount];
+
+            PCDTargetVolume *tv = [[PCDTargetVolume alloc] init];
+            tv.deviceIdentifier = primaryDev;
+            tv.containerIdentifier = cref;
+            tv.volumeGroupUUID = guuid;
+            tv.busProtocol = busProto;
+            tv.isInternal = isInternal;
+            tv.isAPFS = YES;
+            tv.isLocked = locked;
+            tv.isMounted = (effectiveMount.length > 0);
+            tv.mountPath = effectiveMount.length > 0 ? effectiveMount : nil;
+            tv.pairedDataMountPath = dataMount.length > 0 ? dataMount : nil;
+            tv.macOSVersion = ver;
+            tv.hasInstallData = hasInstallData;
+
+            if (locked || effectiveMount.length == 0) {
+                tv.isSelectable = NO;
+                NSString *stateStr = locked ? @"Locked (FileVault)" : @"Unmounted";
+                tv.displayTitle = [NSString stringWithFormat:@"%@ — %@ (%@, APFS %@ — mount/unlock in Disk Utility)",
+                                   name, stateStr, busTag, primaryDev];
+            } else {
+                tv.isSelectable = YES;
+                NSString *desc = ver.length > 0
+                    ? [NSString stringWithFormat:@"macOS %@", ver]
+                    : (hasInstallData ? @"Stage 1/2 Install Data" : @"APFS Volume Group");
+                if (ver.length > 0 && hasInstallData) {
+                    desc = [desc stringByAppendingString:@" • Stage 1/2 Install Data"];
+                }
+                tv.displayTitle = [NSString stringWithFormat:@"%@ — %@ (%@, APFS %@)",
+                                   name, desc, busTag, primaryDev];
+                if (sysMount.length > 0) {
+                    [handledMountPaths addObject:sysMount];
+                }
+                if (dataMount.length > 0) {
+                    [handledMountPaths addObject:dataMount];
+                }
+            }
+            [results addObject:tv];
+        }
+
+        // 1b. Standalone APFS volumes in this container
+        for (id vObj in cVols) {
+            if (![vObj isKindOfClass:[NSDictionary class]]) {
+                continue;
+            }
+            NSDictionary *vDict = (NSDictionary *)vObj;
+            NSString *vdev = [self stringValueForKey:@"DeviceIdentifier" inDict:vDict];
+            if (vdev.length == 0 || [handledDevices containsObject:vdev] || [bootDevices containsObject:vdev]) {
+                continue;
+            }
+            if ([self isExcludedAPFSRole:vDict[@"Roles"]]) {
+                continue;
+            }
+            NSDictionary *dlEntry = diskListEntryByDev[vdev];
+            NSDictionary *vInfo = diskInfoByDevice[vdev];
+            if ([self boolValueForKey:@"OSInternal" inDict:dlEntry defaultValue:NO] ||
+                [self boolValueForKey:@"OSInternalMedia" inDict:vInfo defaultValue:NO]) {
+                continue;
+            }
+
+            NSString *mp = [self stringValueForKey:@"MountPoint" inDict:dlEntry];
+            if (mp.length == 0) {
+                mp = [self stringValueForKey:@"MountPoint" inDict:vInfo];
+            }
+            if ([mp isEqualToString:bootRootPath] || [mp isEqualToString:@"/System/Volumes/Data"] ||
+                [mp isEqualToString:@"/Volumes/macOS Base System"] ||
+                (mp.length > 0 && [handledMountPaths containsObject:mp])) {
+                continue;
+            }
+
+            BOOL locked = [self boolValueForKey:@"Locked" inDict:vDict defaultValue:NO]
+                || [self boolValueForKey:@"Locked" inDict:vInfo defaultValue:NO];
+            NSString *name = [self stringValueForKey:@"Name" inDict:vDict];
+            if (name.length == 0) {
+                name = vdev;
+            }
+
+            NSString *ver = [self macOSVersionAtMountPath:mp];
+            BOOL hasInstallData = [self hasInstallDataAtMountPath:mp];
+            BOOL isInstaller = [self hasInstallerAppAtMountPath:mp];
+
+            PCDTargetVolume *tv = [[PCDTargetVolume alloc] init];
+            tv.deviceIdentifier = vdev;
+            tv.containerIdentifier = cref;
+            tv.busProtocol = busProto;
+            tv.isInternal = isInternal;
+            tv.isAPFS = YES;
+            tv.isLocked = locked;
+            tv.isMounted = (mp.length > 0);
+            tv.mountPath = mp.length > 0 ? mp : nil;
+            tv.macOSVersion = ver;
+            tv.hasInstallData = hasInstallData;
+            tv.isInstallerMedia = isInstaller;
+
+            if (isInstaller && ver.length == 0) {
+                tv.isSelectable = NO;
+                tv.displayTitle = [NSString stringWithFormat:@"%@ — macOS Installer Media (auto-captured, %@, APFS %@)",
+                                   name, busTag, vdev];
+            } else if (locked || mp.length == 0) {
+                tv.isSelectable = NO;
+                NSString *stateStr = locked ? @"Locked (FileVault)" : @"Unmounted";
+                tv.displayTitle = [NSString stringWithFormat:@"%@ — %@ (%@, APFS %@ — mount/unlock in Disk Utility)",
+                                   name, stateStr, busTag, vdev];
+            } else {
+                tv.isSelectable = YES;
+                NSString *desc = @"APFS volume";
+                if (ver.length > 0) {
+                    desc = [NSString stringWithFormat:@"macOS %@", ver];
+                    if (hasInstallData) {
+                        desc = [desc stringByAppendingString:@" • Stage 1/2 Install Data"];
+                    }
+                } else if (hasInstallData) {
+                    desc = @"Stage 1/2 Install Data";
+                }
+                tv.displayTitle = [NSString stringWithFormat:@"%@ — %@ (%@, APFS %@)",
+                                   name, desc, busTag, vdev];
+                [handledMountPaths addObject:mp];
+            }
+            [handledDevices addObject:vdev];
+            [results addObject:tv];
+        }
+    }
+
+    // 2. Non-APFS mounted partitions (HFS+ USB macOS Installers, HFS+ macOS installs, Stage 1/2 targets)
+    for (id diskObj in allDisks) {
+        if (![diskObj isKindOfClass:[NSDictionary class]]) {
+            continue;
+        }
+        NSDictionary *diskDict = (NSDictionary *)diskObj;
+        NSString *wholeId = [self stringValueForKey:@"DeviceIdentifier" inDict:diskDict];
+        NSDictionary *wholeInfo = diskInfoByDevice[wholeId];
+        NSString *busProto = [self stringValueForKey:@"BusProtocol" inDict:wholeInfo];
+        BOOL osInternal = [self boolValueForKey:@"OSInternal" inDict:diskDict defaultValue:NO]
+            || [self boolValueForKey:@"OSInternalMedia" inDict:wholeInfo defaultValue:NO];
+        if ([busProto isEqualToString:@"Disk Image"] || osInternal) {
+            continue;
+        }
+        BOOL isInternal = [self boolValueForKey:@"Internal" inDict:wholeInfo defaultValue:YES];
+        NSString *busTag = [self busTagForInternal:isInternal protocol:busProto];
+
+        NSArray *parts = [diskDict[@"Partitions"] isKindOfClass:[NSArray class]] ? (NSArray *)diskDict[@"Partitions"] : @[];
+        for (id pObj in parts) {
+            if (![pObj isKindOfClass:[NSDictionary class]]) {
+                continue;
+            }
+            NSDictionary *part = (NSDictionary *)pObj;
+            NSString *pdev = [self stringValueForKey:@"DeviceIdentifier" inDict:part];
+            NSString *content = [self stringValueForKey:@"Content" inDict:part];
+            if (pdev.length == 0 || [handledDevices containsObject:pdev] || [bootDevices containsObject:pdev]) {
+                continue;
+            }
+            if ([content isEqualToString:@"EFI"] || [content isEqualToString:@"Apple_APFS"] || [content isEqualToString:@"Apple_Boot"]) {
+                continue;
+            }
+            NSString *mp = [self stringValueForKey:@"MountPoint" inDict:part];
+            if (mp.length == 0 || [mp isEqualToString:bootRootPath] || [mp isEqualToString:@"/Volumes/macOS Base System"] || [handledMountPaths containsObject:mp]) {
+                continue;
+            }
+            NSString *ver = [self macOSVersionAtMountPath:mp];
+            BOOL hasInstallData = [self hasInstallDataAtMountPath:mp];
+            BOOL isInstaller = [self hasInstallerAppAtMountPath:mp];
+            if (ver.length == 0 && !hasInstallData && !isInstaller) {
+                continue;
+            }
+
+            NSString *name = [self stringValueForKey:@"VolumeName" inDict:part];
+            if (name.length == 0) {
+                name = mp.lastPathComponent;
+            }
+
+            PCDTargetVolume *tv = [[PCDTargetVolume alloc] init];
+            tv.deviceIdentifier = pdev;
+            tv.busProtocol = busProto;
+            tv.isInternal = isInternal;
+            tv.isAPFS = NO;
+            tv.isMounted = YES;
+            tv.mountPath = mp;
+            tv.macOSVersion = ver;
+            tv.hasInstallData = hasInstallData;
+            tv.isInstallerMedia = isInstaller;
+
+            if (isInstaller && ver.length == 0) {
+                tv.isSelectable = NO;
+                tv.displayTitle = [NSString stringWithFormat:@"%@ — macOS Installer Media (auto-captured, %@, %@)",
+                                   name, busTag, pdev];
+            } else {
+                tv.isSelectable = YES;
+                NSString *desc = ver.length > 0
+                    ? [NSString stringWithFormat:@"macOS %@", ver]
+                    : @"Stage 1/2 Install Data";
+                tv.displayTitle = [NSString stringWithFormat:@"%@ — %@ (%@, %@)",
+                                   name, desc, busTag, pdev];
+            }
+            [handledMountPaths addObject:mp];
+            [results addObject:tv];
+        }
+    }
+
+    return results;
+}
+
++ (NSArray<PCDTargetVolume *> *)discoverTargetVolumes {
+    NSDictionary *diskList = [self runDiskutilPlistWithArguments:@[@"list", @"-plist"]];
+    NSDictionary *apfsList = [self runDiskutilPlistWithArguments:@[@"apfs", @"list", @"-plist"]];
+    NSDictionary *volGroups = [self runDiskutilPlistWithArguments:@[@"apfs", @"listVolumeGroups", @"-plist"]];
+
+    NSMutableSet<NSString *> *devsToQuery = [NSMutableSet set];
+    NSArray *allDisks = [diskList[@"AllDisksAndPartitions"] isKindOfClass:[NSArray class]]
+        ? (NSArray *)diskList[@"AllDisksAndPartitions"] : @[];
+    for (id dObj in allDisks) {
+        if (![dObj isKindOfClass:[NSDictionary class]]) {
+            continue;
+        }
+        NSString *wholeId = [self stringValueForKey:@"DeviceIdentifier" inDict:(NSDictionary *)dObj];
+        if (wholeId.length > 0) {
+            [devsToQuery addObject:wholeId];
+        }
+    }
+
+    NSArray *apfsContainers = [apfsList[@"Containers"] isKindOfClass:[NSArray class]] ? (NSArray *)apfsList[@"Containers"] : @[];
+    for (id cObj in apfsContainers) {
+        if (![cObj isKindOfClass:[NSDictionary class]]) {
+            continue;
+        }
+        NSDictionary *cDict = (NSDictionary *)cObj;
+        NSString *cref = [self stringValueForKey:@"ContainerReference" inDict:cDict];
+        NSString *phys = [self stringValueForKey:@"DesignatedPhysicalStore" inDict:cDict];
+        if (cref.length > 0) {
+            [devsToQuery addObject:cref];
+        }
+        if (phys.length > 0) {
+            [devsToQuery addObject:phys];
+        }
+        NSArray *cVols = [cDict[@"Volumes"] isKindOfClass:[NSArray class]] ? (NSArray *)cDict[@"Volumes"] : @[];
+        for (id vObj in cVols) {
+            if (![vObj isKindOfClass:[NSDictionary class]]) {
+                continue;
+            }
+            if ([self isExcludedAPFSRole:((NSDictionary *)vObj)[@"Roles"]]) {
+                continue;
+            }
+            NSString *vdev = [self stringValueForKey:@"DeviceIdentifier" inDict:(NSDictionary *)vObj];
+            if (vdev.length > 0) {
+                [devsToQuery addObject:vdev];
+            }
+        }
+    }
+
+    NSMutableDictionary<NSString *, NSDictionary *> *infoByDev = [NSMutableDictionary dictionary];
+    for (NSString *dev in devsToQuery) {
+        NSDictionary *info = [self runDiskutilPlistWithArguments:@[@"info", @"-plist", dev]];
+        if (info) {
+            infoByDev[dev] = info;
+        }
+    }
+
+    return [self parseTargetVolumesFromDiskListPlist:diskList
+                                       apfsListPlist:apfsList
+                                   volumeGroupsPlist:volGroups
+                                    diskInfoByDevice:infoByDev
+                                        bootRootPath:@"/"];
 }
 
 + (NSString *)sanitizeOptionValue:(NSString *)value {

@@ -537,7 +537,16 @@ def _summarize_efi(bundle: BundleReader) -> list[dict[str, Any]]:
             "kext_versions": {},
             "opencore_logs": [],
             "opencore_signals": [],
+            "disk_info": {},
         }
+        disk_info_text = bundle.read_text(f"{prefix}disk_info.txt")
+        if disk_info_text:
+            dinfo: dict[str, str] = {}
+            for line in disk_info_text.splitlines():
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    dinfo[k.strip().lower().replace(" ", "_")] = v.strip()
+            entry["disk_info"] = dinfo
         cfg = bundle.read_plist(f"{prefix}config.plist")
         if isinstance(cfg, dict):
             entry["has_config"] = True
@@ -1419,6 +1428,7 @@ def _parse_t2_research_summary(bundle: BundleReader) -> dict[str, Any]:
 def _parse_installer_stage(bundle: BundleReader) -> dict[str, Any]:
     nvram_txt = bundle.read_text("installer/installer_nvram.txt")
     inv_txt = bundle.read_text("installer/install_data_inventory.txt")
+    usb_txt = bundle.read_text("installer/usb_installers.txt")
     inst_files = [Path(r).name for r in bundle.list_files("installer/install_data_files/")]
     has_recovery_log = bool(bundle.read_text("installer/recovery_install.log"))
     has_install_data = bool(inv_txt and "No 'macOS Install Data' directories found" not in inv_txt)
@@ -1427,10 +1437,38 @@ def _parse_installer_stage(bundle: BundleReader) -> dict[str, Any]:
         for line in nvram_txt.splitlines()
         if line.strip() and not line.startswith("===") and line.strip() != "(none matched)"
     ]
+    usb_installers: list[dict[str, Any]] = []
+    cur_usb: Optional[dict[str, Any]] = None
+    for line in usb_txt.splitlines():
+        s = line.strip()
+        m_hdr = re.match(r"^---\s+Installer Volume:\s+(.+?)\s+---$", s)
+        if m_hdr:
+            if cur_usb:
+                usb_installers.append(cur_usb)
+            cur_usb = {"volume": m_hdr.group(1), "apps": []}
+            continue
+        if cur_usb is None or not s:
+            continue
+        if s.startswith("Device Identifier:"):
+            cur_usb["device"] = s.split(":", 1)[1].strip()
+        elif s.startswith("Device Location:"):
+            cur_usb["location"] = s.split(":", 1)[1].strip()
+        elif s.startswith("Protocol:"):
+            cur_usb["protocol"] = s.split(":", 1)[1].strip()
+        elif s.startswith("Media Name:"):
+            cur_usb["media_name"] = s.split(":", 1)[1].strip()
+        elif s.startswith("Companion EFI Partition:"):
+            cur_usb["companion_efi"] = s.split(":", 1)[1].strip()
+        elif s.startswith("Installer App:"):
+            cur_usb["apps"].append(s.split(":", 1)[1].strip())
+    if cur_usb:
+        usb_installers.append(cur_usb)
+
     return {
-        "present": bool(nvram_txt or inv_txt or inst_files or has_recovery_log),
+        "present": bool(nvram_txt or inv_txt or usb_txt or inst_files or has_recovery_log),
         "install_data_found": has_install_data,
         "install_data_files": inst_files,
+        "usb_installers": usb_installers,
         "recovery_install_log_present": has_recovery_log,
         "installer_nvram_keys": nvram_lines[:20],
     }
@@ -1508,9 +1546,22 @@ def build_triage_report(bundle: BundleReader) -> dict[str, Any]:
             [Path(r).name for r in bundle.list_files("offline_target/patcher_logs/")]
             + [Path(r).name for r in bundle.list_files("offline_target/oclp_logs/")]  # branding: legacy
         )
+        tinfo_text = bundle.read_text("offline_target/target_info.txt")
+        tmeta: dict[str, str] = {}
+        for line in tinfo_text.splitlines()[:20]:
+            if line.startswith("==="):
+                break
+            if ":" in line:
+                k, v = line.split(":", 1)
+                tmeta[k.strip().lower().replace(" ", "_")] = v.strip()
         offline_info = {
-            "target_info_present": bool(bundle.read_text("offline_target/target_info.txt")),
+            "target_info_present": bool(tinfo_text),
             "drive_info_present": bool(bundle.read_text("offline_target/drive_info.txt")),
+            "apfs_container": tmeta.get("apfs_container", ""),
+            "apfs_volume_group": tmeta.get("apfs_volume_group", ""),
+            "device_location": tmeta.get("device_location", ""),
+            "bus_protocol": tmeta.get("bus_protocol", ""),
+            "media_name": tmeta.get("media_name", ""),
             "patcher_logs": offline_logs,
             "diagnostic_reports": _summarize_diagnostic_reports(bundle, "offline_target/diagnostic_reports/"),
         }
@@ -1659,10 +1710,13 @@ def render_text_report(report: dict[str, Any]) -> str:
     if not efis:
         lines.append("  None captured")
     for efi in efis:
+        dinfo = efi.get("disk_info") or {}
+        d_parts = [p for p in (dinfo.get("device_location"), dinfo.get("protocol"), dinfo.get("media_name")) if p and p != "unknown"]
+        disk_suffix = f" ({', '.join(d_parts)})" if d_parts else ""
         if efi["has_config"]:
             target_Suffix = f" target={efi['patcher_model']}" if efi.get("patcher_model") else ""
             lines.append(
-                f"  [{efi['tag']}] SMBIOS={efi.get('smbios_product')}{target_Suffix} "
+                f"  [{efi['tag']}]{disk_suffix} SMBIOS={efi.get('smbios_product')}{target_Suffix} "
                 f"SBM={efi.get('secure_boot_model')} csr={efi.get('csr_active_config_hex')}"
             )
             flags = []
@@ -1693,7 +1747,7 @@ def render_text_report(report: dict[str, Any]) -> str:
             if efi.get("enabled_acpi"):
                 lines.append(f"    acpi: {', '.join(efi['enabled_acpi'])}")
         else:
-            lines.append(f"  [{efi['tag']}] logs only: {', '.join(efi.get('opencore_logs', []))}")
+            lines.append(f"  [{efi['tag']}]{disk_suffix} logs only: {', '.join(efi.get('opencore_logs', []))}")
         for sig in efi.get("opencore_signals", [])[:10]:
             lines.append(f"    OC log: {sig}")
 
@@ -1740,8 +1794,16 @@ def render_text_report(report: dict[str, Any]) -> str:
         lines.append(
             f"  macOS Install Data: {inst.get('install_data_found')} "
             f"| Captured files: {len(inst.get('install_data_files', []))} "
+            f"| USB installers: {len(inst.get('usb_installers', []))} "
             f"| Recovery install.log: {inst.get('recovery_install_log_present')}"
         )
+        for uinst in inst.get("usb_installers", []):
+            u_apps = ", ".join(uinst.get("apps", [])) or "installer media"
+            lines.append(
+                f"  USB Installer [{uinst.get('volume', '?')}]: {uinst.get('device', '?')} "
+                f"({uinst.get('location', '?')}, {uinst.get('protocol', '?')}) "
+                f"EFI={uinst.get('companion_efi', 'none')} | {u_apps}"
+            )
         for nv in inst.get("installer_nvram_keys", [])[:10]:
             lines.append(f"  NVRAM: {nv}")
 
@@ -1789,9 +1851,11 @@ def render_text_report(report: dict[str, Any]) -> str:
 
     if report.get("offline_target"):
         off = report["offline_target"]
+        off_bus = ", ".join(p for p in (off.get("device_location"), off.get("bus_protocol"), off.get("apfs_container")) if p)
+        off_bus_str = f" [{off_bus}]" if off_bus else ""
         lines.append("")
         lines.append(
-            f"Offline Target Volume: {len(off['patcher_logs'])} patcher logs, "
+            f"Offline Target Volume{off_bus_str}: {len(off['patcher_logs'])} patcher logs, "
             f"{len(off['diagnostic_reports'])} diagnostic reports, "
             f"drive_info={off.get('drive_info_present', False)}"
         )
