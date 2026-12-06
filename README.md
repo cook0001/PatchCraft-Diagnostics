@@ -1,0 +1,53 @@
+# PatchCraft Diagnostics
+
+Standalone native macOS diagnostics and log collection app for troubleshooting BridgePatcher, OpenCore Legacy Patcher, Golden Gate, OCPBP, and Intel T2 Macs.
+
+Built with Objective-C and AppKit (`Universal2`: `x86_64` + `arm64`, macOS 10.13 High Sierra through macOS 26 Tahoe) with zero external runtime dependencies, bundling a standalone `zsh` collector (`Collect-PatchCraft-Diagnostics.command`) that also runs directly in macOS Recovery Terminal.
+
+## Features
+
+- **Native macOS GUI (`PatchCraft Diagnostics.app`)**:
+  - Live progress streaming and indeterminate progress bar during both unprivileged and elevated (`with administrator privileges`) captures.
+  - Stage selector (including Stage 1 installer, Stage 2 `macOS Update Assistant`, and T2 SEP / AppleKeyStore / bridgeOS hangs), short note, custom output folder, and screenshot/photo attachments.
+  - **Pull OpenCore Logs**: archives `opencore-*.txt` and `Lilu_*.txt` from mounted and (optionally) temporarily read-only-mounted EFI partitions into `~/Library/Logs/PatchCraft/Diagnostics/opencore-logs/`.
+  - **Logs & Tools menu**: one-click shortcuts to BridgePatcher logs, OCLP logs, archived OpenCore boot logs, `/var/log`, DiagnosticReports, and **Export Collector Script for Recovery...** to copy the standalone `.command` onto a USB drive.
+- **Standalone RecoveryOS & CLI Collector (`collector/Collect-PatchCraft-Diagnostics.command`)**:
+  - Hardware & sanitized IORegistry dumps (PCI, DeviceTree, USB controllers/devices, graphics, audio/network, T2/iBridge/SEP/BridgeAudio).
+  - OS, SIP, Authenticated Root, FileVault, Gatekeeper, NVRAM, `t2_arv_status.txt` (T2 `HardwareModel`, `AppleSecureBootPolicy`, `IODeviceTree:/chosen`, `IODeviceTree:/efi/platform` `apple-coprocessor-version`, live and read-only all-APFS `Preboot` `OS.dmg.root_hash.*.im4m` manifests, `boot.efi` `SBGMFNS` pattern check), decoded `aapl,panic-info`, and `t2_boot_signals.txt`.
+  - Stage 1 and Stage 2 installer diagnostics (`macOS Install Data` listings and sanitized small logs/plists, OTA/installer NVRAM variables, live RecoveryOS `/var/log/install.log`, and `logs/unified_filtered/installer_and_msu.log`).
+  - T2 security snapshot (`SPiBridgeDataType`, Find My Mac & Activation Lock status, parsed `.panic`/`.ips` signatures) and offline panic-volume drive/APFS/crypto-user reports.
+  - Automatic zip splitting at 24 MB for easy upload.
+- **Maintainer Triage CLI (`tools/triage_bundle.py`)**:
+  - Summarizes `.zip` bundles (including split parts) or directories without manual extraction, supports `--json`, `--grep`, `--usb-out`, and `--check-redaction`.
+
+## Privacy and Redaction
+
+Always redacted before packaging:
+- MAC addresses, Bluetooth controller info, Find My / iCloud NVRAM tokens, Wi-Fi SSIDs/BSSIDs/passphrases, network signatures, computer and user names, email addresses, and `/Users/<username>` paths (preserving `/Users/Shared`).
+
+Hardware identifiers (Mac serial number, MLB, ROM, UUIDs, spoofed serial NVRAM keys, and OpenCore `ApECID`) are kept by default for private T2 research. Check **Redact hardware identifiers** in the app (or pass `--redact-identifiers` on the CLI) when preparing a bundle for a public GitHub issue.
+
+## Building & Testing
+
+```sh
+# Build Universal2 dist/PatchCraft Diagnostics.app
+make app
+
+# Build and package as a Universal2 zip
+./scripts/build-app.sh --zip
+
+# Run zsh syntax check, Objective-C runner tests, and Python end-to-end triage tests
+make test
+```
+
+## Standalone RecoveryOS Usage
+
+Use **Logs & Tools -> Export Collector Script for Recovery...** in the app to copy `Collect-PatchCraft-Diagnostics.command` onto a USB drive, then run from Recovery Terminal:
+
+```sh
+zsh /Volumes/<DriveName>/Collect-PatchCraft-Diagnostics.command --terminal --out /Volumes/<DriveName>
+```
+
+## License
+
+BSD 3-Clause (see `LICENSE`).

@@ -1,0 +1,81 @@
+#import <Cocoa/Cocoa.h>
+#import "PCDMainWindowController.h"
+
+@interface PCDAppDelegate : NSObject <NSApplicationDelegate>
+@property (nonatomic, strong) PCDMainWindowController *mainWindowController;
+@end
+
+@implementation PCDAppDelegate
+
+- (void)buildMainMenu {
+    NSMenu *mainMenu = [[NSMenu alloc] init];
+
+    // App menu
+    NSMenuItem *appItem = [[NSMenuItem alloc] init];
+    [mainMenu addItem:appItem];
+    NSMenu *appMenu = [[NSMenu alloc] init];
+    [appMenu addItemWithTitle:@"About PatchCraft Diagnostics" action:@selector(orderFrontStandardAboutPanel:) keyEquivalent:@""];
+    [appMenu addItem:[NSMenuItem separatorItem]];
+    [appMenu addItemWithTitle:@"Hide PatchCraft Diagnostics" action:@selector(hide:) keyEquivalent:@"h"];
+    NSMenuItem *hideOthers = [appMenu addItemWithTitle:@"Hide Others" action:@selector(hideOtherApplications:) keyEquivalent:@"h"];
+    hideOthers.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagOption;
+    [appMenu addItemWithTitle:@"Show All" action:@selector(unhideAllApplications:) keyEquivalent:@""];
+    [appMenu addItem:[NSMenuItem separatorItem]];
+    [appMenu addItemWithTitle:@"Quit PatchCraft Diagnostics" action:@selector(terminate:) keyEquivalent:@"q"];
+    appItem.submenu = appMenu;
+
+    // File menu
+    NSMenuItem *fileItem = [[NSMenuItem alloc] init];
+    [mainMenu addItem:fileItem];
+    NSMenu *fileMenu = [[NSMenu alloc] initWithTitle:@"File"];
+    NSMenuItem *collectItem = [[NSMenuItem alloc] initWithTitle:@"Collect Diagnostics" action:@selector(triggerCollectDiagnostics:) keyEquivalent:@"r"];
+    collectItem.target = self.mainWindowController;
+    [fileMenu addItem:collectItem];
+    NSMenuItem *pullItem = [[NSMenuItem alloc] initWithTitle:@"Pull OpenCore Logs" action:@selector(triggerPullOpenCoreLogs:) keyEquivalent:@"l"];
+    pullItem.target = self.mainWindowController;
+    [fileMenu addItem:pullItem];
+    NSMenuItem *exportItem = [[NSMenuItem alloc] initWithTitle:@"Export Collector Script for Recovery..." action:@selector(triggerExportRecoveryScript:) keyEquivalent:@"e"];
+    exportItem.target = self.mainWindowController;
+    [fileMenu addItem:exportItem];
+    [fileMenu addItem:[NSMenuItem separatorItem]];
+    [fileMenu addItemWithTitle:@"Close Window" action:@selector(performClose:) keyEquivalent:@"w"];
+    fileItem.submenu = fileMenu;
+
+    // Edit menu (enables Cmd+C/V/X/A in text inputs and log view)
+    NSMenuItem *editItem = [[NSMenuItem alloc] init];
+    [mainMenu addItem:editItem];
+    NSMenu *editMenu = [[NSMenu alloc] initWithTitle:@"Edit"];
+    [editMenu addItemWithTitle:@"Cut" action:@selector(cut:) keyEquivalent:@"x"];
+    [editMenu addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@"c"];
+    [editMenu addItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@"v"];
+    [editMenu addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
+    editItem.submenu = editMenu;
+
+    NSApp.mainMenu = mainMenu;
+}
+
+- (void)applicationDidFinishLaunching:(NSNotification *)notification {
+    self.mainWindowController = [[PCDMainWindowController alloc] init];
+    [self buildMainMenu];
+    [self.mainWindowController showWindow:nil];
+    [NSApp activateIgnoringOtherApps:YES];
+}
+
+- (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender {
+    return YES;
+}
+
+@end
+
+int main(int argc, const char *argv[]) {
+    (void)argc;
+    (void)argv;
+    @autoreleasepool {
+        NSApplication *app = [NSApplication sharedApplication];
+        [app setActivationPolicy:NSApplicationActivationPolicyRegular];
+        PCDAppDelegate *delegate = [[PCDAppDelegate alloc] init];
+        app.delegate = delegate;
+        [app run];
+    }
+    return 0;
+}
