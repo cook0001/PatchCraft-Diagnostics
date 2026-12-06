@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Maintainer triage CLI for PatchCraft, BridgePatcher, and OCLP diagnostic bundles."""
+"""Maintainer triage CLI for PatchCraft, BridgePatcher, and OCLP diagnostic bundles.
+
+Copyright (c) 2026 Daniel Cook (cook0001). Licensed under BSD 3-Clause (see LICENSE).
+"""
 
 import argparse
 import json

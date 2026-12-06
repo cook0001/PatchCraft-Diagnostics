@@ -6,8 +6,8 @@ REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 DIST_DIR="$REPO_DIR/dist"
 BUILD_DIR="$REPO_DIR/build"
 
-VERSION="${VERSION:-1.1.0}"
-BUILD_NUM="${BUILD_NUM:-2}"
+VERSION="${VERSION:-1.1.1}"
+BUILD_NUM="${BUILD_NUM:-3}"
 SIGN_ID="-"
 MAKE_ZIP=0
 
@@ -94,6 +94,7 @@ cp "$REPO_DIR/tools/triage_bundle.py" \
   "$APP_BUNDLE/Contents/Resources/triage_bundle.py"
 chmod 755 "$APP_BUNDLE/Contents/Resources/triage_bundle.py"
 cp "$REPO_DIR/LICENSE" "$APP_BUNDLE/Contents/Resources/LICENSE"
+cp "$REPO_DIR/THIRD-PARTY-NOTICES.txt" "$APP_BUNDLE/Contents/Resources/THIRD-PARTY-NOTICES.txt"
 
 echo "Code signing ($SIGN_ID)..."
 if [ "$SIGN_ID" = "-" ]; then

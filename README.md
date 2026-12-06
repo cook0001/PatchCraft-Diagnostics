@@ -50,4 +50,6 @@ zsh /Volumes/<DriveName>/Collect-PatchCraft-Diagnostics.command --terminal --out
 
 ## License
 
-BSD 3-Clause (see `LICENSE`).
+PatchCraft Diagnostics is licensed under the BSD 3-Clause License (see `LICENSE`).
+
+Portions of `collector/Collect-PatchCraft-Diagnostics.command` include software developed by Albert Steinhof and BridgePatcher contributors (adapted from `bridgepatcher/BridgePatcher` PR #956) under BSD 4-Clause terms (see `THIRD-PARTY-NOTICES.txt`).

@@ -3,6 +3,11 @@
 # Standalone read-only diagnostic and log collector for macOS patcher troubleshooting
 # (BridgePatcher, OpenCore Legacy Patcher, Golden Gate, OCPBP, and Intel T2 Macs).
 # Zero Python or Xcode Command Line Tools required; runs on macOS 10.13+ and RecoveryOS.
+#
+# Copyright (c) 2026 Daniel Cook (cook0001). Licensed under BSD 3-Clause (see LICENSE).
+# Portions adapted from bridgepatcher/BridgePatcher PR #956
+# (Copyright (c) 2026 Albert Steinhof and BridgePatcher contributors) under BSD 4-Clause;
+# see THIRD-PARTY-NOTICES.txt for full copyright notice, conditions, and disclaimer.
 
 emulate -L zsh
 setopt NULL_GLOB
