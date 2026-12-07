@@ -4,6 +4,8 @@ Standalone native macOS diagnostics and log collection app for troubleshooting B
 
 Built with Objective-C and AppKit (`Universal2`: `x86_64` + `arm64`, macOS 10.13 High Sierra through macOS 26 Tahoe) with zero external runtime dependencies, bundling a standalone `zsh` collector (`Collect-PatchCraft-Diagnostics.command`) that also runs directly in macOS Recovery Terminal.
 
+PatchCraft Diagnostics is an independent utility maintained by PatchCraft (`@cook0001`) and is not affiliated with or endorsed by Dortania, BridgePatcher, or Apple Inc.
+
 ## Download & Quick Start
 
 Download the signed and Apple-notarized app (`.dmg` or `.zip`) from [GitHub Releases](https://github.com/cook0001/PatchCraft-Diagnostics/releases/latest), or run the standalone collector directly from Terminal.
