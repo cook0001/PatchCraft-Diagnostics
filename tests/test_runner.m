@@ -1,5 +1,7 @@
 #import <Foundation/Foundation.h>
 #import "../src/PCDDiagnosticsRunner.h"
+#import "../src/PCDEnvelopeEncryptor.h"
+#import "../src/PCDUploadClient.h"
 
 #include <sys/stat.h>
 #include <unistd.h>
@@ -13,8 +15,133 @@ static void assertTrue(BOOL cond, const char *expr, int line) {
 
 #define CHECK(expr) assertTrue((expr), #expr, __LINE__)
 
+static int runObjCUploadBridgeMode(void) {
+    NSDictionary<NSString *, NSString *> *env = NSProcessInfo.processInfo.environment;
+    NSString *zipPath = env[@"PCD_TEST_UPLOAD_ZIP"];
+    NSString *mode = env[@"PCD_TEST_UPLOAD_MODE"] ?: @"github";
+    NSError *err = nil;
+
+    NSURL *endpoint = [PCDUploadClient resolveEndpointURLWithError:&err];
+    CHECK(endpoint != nil && err == nil);
+    NSString *pubPEM = [PCDUploadClient resolveRecipientPublicKeyPEMWithError:&err];
+    CHECK(pubPEM != nil && err == nil);
+    NSString *keyID = [PCDUploadClient resolveRecipientKeyID];
+
+    PCDUploadClient *client = [[PCDUploadClient alloc] initWithEndpointURL:endpoint error:&err];
+    CHECK(client != nil && err == nil);
+
+    // Verify /v1/info
+    dispatch_semaphore_t infoSem = dispatch_semaphore_create(0);
+    __block PCDUploadServerInfo *info = nil;
+    __block NSError *infoErr = nil;
+    [client fetchServerInfoWithCompletion:^(PCDUploadServerInfo *res, NSError *e) {
+        info = res;
+        infoErr = e;
+        dispatch_semaphore_signal(infoSem);
+    }];
+    dispatch_semaphore_wait(infoSem, DISPATCH_TIME_FOREVER);
+    CHECK(info != nil && infoErr == nil);
+    CHECK(info.apiVersion == 1);
+    CHECK(info.chunkSizeBytes > 0);
+    CHECK([info.acceptedKeyIDs containsObject:keyID]);
+
+    // Encrypt via Obj-C PCDEnvelopeEncryptor
+    NSString *pcencPath = [zipPath stringByAppendingString:@".pcenc"];
+    PCDEnvelopeEncryptionResult *enc = [PCDEnvelopeEncryptor encryptFileAtPath:zipPath
+                                                                    outputPath:pcencPath
+                                                                  publicKeyPEM:pubPEM
+                                                                         keyID:keyID
+                                                                   contentType:@"application/zip"
+                                                                    cancelFlag:NULL
+                                                                      progress:nil
+                                                                         error:&err];
+    CHECK(enc != nil && err == nil);
+    struct stat encSt;
+    CHECK(stat(pcencPath.fileSystemRepresentation, &encSt) == 0 && (encSt.st_mode & 0777) == 0600);
+    CHECK(enc.envelopeSHA256Hex.length == 64);
+
+    PCDUploadTarget *target = nil;
+    PCDDeviceAuthSession *session = nil;
+    if ([mode isEqualToString:@"code"]) {
+        target = [PCDUploadTarget uploadCodeTargetWithCode:(env[@"PCD_TEST_UPLOAD_CODE"] ?: @"PCUP-TEST-1234") error:&err];
+        CHECK(target != nil && err == nil);
+    } else {
+        target = [PCDUploadTarget parseGitHubIssueInput:@"https://github.com/cook0001/BridgePatcher/issues/42" error:&err];
+        CHECK(target != nil && err == nil);
+
+        // Device Flow start
+        dispatch_semaphore_t startSem = dispatch_semaphore_create(0);
+        __block PCDDeviceAuthChallenge *challenge = nil;
+        __block NSError *startErr = nil;
+        [client startDeviceAuthWithCompletion:^(PCDDeviceAuthChallenge *c, NSError *e) {
+            challenge = c;
+            startErr = e;
+            dispatch_semaphore_signal(startSem);
+        }];
+        dispatch_semaphore_wait(startSem, DISPATCH_TIME_FOREVER);
+        CHECK(challenge != nil && startErr == nil);
+        CHECK(challenge.deviceSessionID.length > 0 && challenge.userCode.length > 0);
+
+        // Poll twice (first pending, then authorized)
+        for (int attempt = 0; attempt < 5 && !session; attempt++) {
+            dispatch_semaphore_t pollSem = dispatch_semaphore_create(0);
+            __block NSString *st = nil;
+            __block PCDDeviceAuthSession *s = nil;
+            __block NSError *pe = nil;
+            [client pollDeviceAuthSessionID:challenge.deviceSessionID completion:^(NSString *status, PCDDeviceAuthSession *sess, NSError *e) {
+                st = status;
+                s = sess;
+                pe = e;
+                dispatch_semaphore_signal(pollSem);
+            }];
+            dispatch_semaphore_wait(pollSem, DISPATCH_TIME_FOREVER);
+            CHECK(pe == nil);
+            if ([st isEqualToString:@"authorized"]) {
+                session = s;
+            }
+        }
+        CHECK(session != nil && session.uploadToken.length > 0);
+    }
+
+    PCDUploadMetadata *meta = [[PCDUploadMetadata alloc] init];
+    meta.stage = @"T2 Mac: SEP / AppleKeyStore / bridgeOS panic or hang";
+    meta.redactedIdentifiers = NO;
+    meta.keyID = keyID;
+    meta.contentType = @"application/zip";
+
+    dispatch_semaphore_t upSem = dispatch_semaphore_create(0);
+    __block PCDUploadCompletion *comp = nil;
+    __block NSError *upErr = nil;
+    [client uploadEncryptedFileAtPath:enc.outputPath
+                     originalFilename:pcencPath.lastPathComponent
+                           totalBytes:enc.envelopeBytes
+                            sha256Hex:enc.envelopeSHA256Hex
+                               target:target
+                          authSession:session
+                             metadata:meta
+                           cancelFlag:NULL
+                             progress:nil
+                           completion:^(PCDUploadCompletion *res, NSError *e) {
+        comp = res;
+        upErr = e;
+        dispatch_semaphore_signal(upSem);
+    }];
+    dispatch_semaphore_wait(upSem, DISPATCH_TIME_FOREVER);
+    CHECK(comp != nil && upErr == nil);
+    CHECK([comp.referenceID hasPrefix:@"log_"]);
+    CHECK(comp.bytesStored == enc.envelopeBytes);
+
+    [[NSFileManager defaultManager] removeItemAtPath:pcencPath error:nil];
+    [client invalidate];
+    printf("OBJC_UPLOAD_BRIDGE_OK:%s\n", comp.referenceID.UTF8String);
+    return 0;
+}
+
 int main(void) {
     @autoreleasepool {
+        if (NSProcessInfo.processInfo.environment[@"PCD_TEST_UPLOAD_ZIP"].length > 0) {
+            return runObjCUploadBridgeMode();
+        }
         // 1. Sanitization and AppleScript escaping
         CHECK([[PCDDiagnosticsRunner sanitizeOptionValue:@"a\nb\r\nc  "] isEqualToString:@"a b  c"]);
         CHECK([[PCDDiagnosticsRunner escapeForAppleScript:@"foo\"bar\\baz"] isEqualToString:@"foo\\\"bar\\\\baz"]);
@@ -288,6 +415,73 @@ int main(void) {
         CHECK([captured.bundlePaths.firstObject.lastPathComponent hasPrefix:@"patchcraft-diag-"]);
 
         [fm removeItemAtPath:outDir error:nil];
+
+        // 10. Deep-link parser, endpoint allowlist, GitHub target parsing, and security invariants
+        CHECK([PCDUploadClient isAllowedEndpointURL:[NSURL URLWithString:@"https://logs.patchcraft.dev"]]);
+        CHECK([PCDUploadClient isAllowedEndpointURL:[NSURL URLWithString:@"http://127.0.0.1:8790"]]);
+        CHECK([PCDUploadClient isAllowedEndpointURL:[NSURL URLWithString:@"http://localhost:8790"]]);
+        CHECK(![PCDUploadClient isAllowedEndpointURL:[NSURL URLWithString:@"http://logs.patchcraft.dev"]]);
+        CHECK(![PCDUploadClient isAllowedEndpointURL:[NSURL URLWithString:@"https://user:pass@logs.patchcraft.dev"]]);
+        CHECK(![PCDUploadClient isAllowedEndpointURL:[NSURL URLWithString:@"ftp://logs.patchcraft.dev"]]);
+
+        NSError *parseErr = nil;
+        PCDUploadTarget *t1 = [PCDUploadTarget parseGitHubIssueInput:@"https://github.com/cook0001/BridgePatcher/issues/123" error:&parseErr];
+        CHECK(t1 != nil && parseErr == nil && t1.type == PCDUploadTargetTypeGitHubIssue);
+        CHECK([t1.repo isEqualToString:@"cook0001/BridgePatcher"] && t1.issueNumber == 123);
+
+        PCDUploadTarget *t2 = [PCDUploadTarget parseGitHubIssueInput:@"https://github.com/cook0001/PatchCraft-Diagnostics/pull/7#discussion_r1" error:&parseErr];
+        CHECK(t2 != nil && [t2.repo isEqualToString:@"cook0001/PatchCraft-Diagnostics"] && t2.issueNumber == 7);
+
+        PCDUploadTarget *t3 = [PCDUploadTarget parseGitHubIssueInput:@"cook0001/BridgePatcher#55" error:&parseErr];
+        CHECK(t3 != nil && [t3.repo isEqualToString:@"cook0001/BridgePatcher"] && t3.issueNumber == 55);
+
+        CHECK([PCDUploadTarget parseGitHubIssueInput:@"https://evil.example/cook0001/BridgePatcher/issues/1" error:&parseErr] == nil);
+        CHECK([PCDUploadTarget parseGitHubIssueInput:@"../etc/passwd#1" error:&parseErr] == nil);
+
+        // Deep-link pre-fill ignores injected endpoint/pubkey parameters
+        PCDUploadTarget *dl1 = [PCDUploadTarget parseDeepLinkURL:[NSURL URLWithString:@"patchcraft-diag://send-logs?repo=cook0001/BridgePatcher&issue=42&endpoint=http://evil.example&pubkey=/tmp/evil.pem"] error:&parseErr];
+        CHECK(dl1 != nil && dl1.type == PCDUploadTargetTypeGitHubIssue && [dl1.repo isEqualToString:@"cook0001/BridgePatcher"] && dl1.issueNumber == 42);
+
+        PCDUploadTarget *dl2 = [PCDUploadTarget parseDeepLinkURL:[NSURL URLWithString:@"patchcraft-diag://send-logs?url=https%3A%2F%2Fgithub.com%2Fcook0001%2FBridgePatcher%2Fpull%2F99"] error:&parseErr];
+        CHECK(dl2 != nil && dl2.type == PCDUploadTargetTypeGitHubIssue && [dl2.repo isEqualToString:@"cook0001/BridgePatcher"] && dl2.issueNumber == 99);
+
+        PCDUploadTarget *dl3 = [PCDUploadTarget parseDeepLinkURL:[NSURL URLWithString:@"patchcraft-diag://send-logs?code=PCUP-AB12-CD34"] error:&parseErr];
+        CHECK(dl3 != nil && dl3.type == PCDUploadTargetTypeUploadCode && [dl3.uploadCode isEqualToString:@"PCUP-AB12-CD34"]);
+
+        CHECK([PCDUploadTarget parseDeepLinkURL:[NSURL URLWithString:@"https://logs.patchcraft.dev/send-logs?code=PCUP-AB12-CD34"] error:&parseErr] == nil);
+        CHECK([PCDUploadTarget parseDeepLinkURL:[NSURL URLWithString:@"patchcraft-diag://evil-action?code=PCUP-AB12-CD34"] error:&parseErr] == nil);
+        CHECK([PCDUploadTarget parseDeepLinkURL:[NSURL URLWithString:@"patchcraft-diag://send-logs?repo=cook0001/BridgePatcher&issue=-5"] error:&parseErr] == nil);
+
+        // 11. Split archive consolidation + manifest redaction inspection
+        NSString *mergeWork = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"pcd-merge-%u", getpid()]];
+        NSString *p1Stage = [mergeWork stringByAppendingPathComponent:@"p1/patchcraft-diag-Test-1"];
+        NSString *p2Stage = [mergeWork stringByAppendingPathComponent:@"p2/patchcraft-diag-Test-1/logs"];
+        CHECK([fm createDirectoryAtPath:p1Stage withIntermediateDirectories:YES attributes:nil error:nil]);
+        CHECK([fm createDirectoryAtPath:p2Stage withIntermediateDirectories:YES attributes:nil error:nil]);
+        [@"{\"redaction\":{\"identifiers_redacted\":true}}" writeToFile:[p1Stage stringByAppendingPathComponent:@"manifest.json"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        [@"unified log line\n" writeToFile:[p2Stage stringByAppendingPathComponent:@"unified.log"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+
+        NSString *zip1 = [mergeWork stringByAppendingPathComponent:@"part1.zip"];
+        NSString *zip2 = [mergeWork stringByAppendingPathComponent:@"part2.zip"];
+        for (NSArray<NSString *> *pair in @[@[[mergeWork stringByAppendingPathComponent:@"p1"], zip1], @[[mergeWork stringByAppendingPathComponent:@"p2"], zip2]]) {
+            NSTask *zt = [[NSTask alloc] init];
+            zt.launchPath = @"/usr/bin/zip";
+            zt.currentDirectoryPath = pair[0];
+            zt.arguments = @[@"-rq", pair[1], @"patchcraft-diag-Test-1"];
+            zt.standardOutput = [NSFileHandle fileHandleWithNullDevice];
+            zt.standardError = [NSFileHandle fileHandleWithNullDevice];
+            [zt launch];
+            [zt waitUntilExit];
+            CHECK(zt.terminationStatus == 0);
+        }
+
+        NSError *mergeErr = nil;
+        NSString *mergedZip = [PCDUploadClient consolidateBundlePaths:@[zip1, zip2] intoTempDirectory:mergeWork error:&mergeErr];
+        CHECK(mergedZip != nil && mergeErr == nil && [fm fileExistsAtPath:mergedZip]);
+        NSNumber *inspectedRedacted = [PCDUploadClient inspectIdentifiersRedactedInZipAtPath:mergedZip];
+        CHECK(inspectedRedacted != nil && inspectedRedacted.boolValue == YES);
+        [fm removeItemAtPath:mergeWork error:nil];
+
         printf("ALL_OBJC_RUNNER_TESTS_PASSED (streamed %lu lines)\n", (unsigned long)streamedCount);
     }
     return 0;

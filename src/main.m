@@ -3,6 +3,7 @@
 
 @interface PCDAppDelegate : NSObject <NSApplicationDelegate>
 @property (nonatomic, strong) PCDMainWindowController *mainWindowController;
+@property (nonatomic, strong, nullable) NSURL *pendingDeepLinkURL;
 @end
 
 @implementation PCDAppDelegate
@@ -31,6 +32,9 @@
     NSMenuItem *collectItem = [[NSMenuItem alloc] initWithTitle:@"Collect Diagnostics" action:@selector(triggerCollectDiagnostics:) keyEquivalent:@"r"];
     collectItem.target = self.mainWindowController;
     [fileMenu addItem:collectItem];
+    NSMenuItem *sendItem = [[NSMenuItem alloc] initWithTitle:@"Send Private Logs..." action:@selector(triggerSendPrivateLogs:) keyEquivalent:@"U"];
+    sendItem.target = self.mainWindowController;
+    [fileMenu addItem:sendItem];
     NSMenuItem *pullItem = [[NSMenuItem alloc] initWithTitle:@"Pull OpenCore Logs" action:@selector(triggerPullOpenCoreLogs:) keyEquivalent:@"l"];
     pullItem.target = self.mainWindowController;
     [fileMenu addItem:pullItem];
@@ -67,20 +71,46 @@
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
+    (void)notification;
     self.mainWindowController = [[PCDMainWindowController alloc] init];
     [self buildMainMenu];
     [self.mainWindowController showWindow:nil];
     [NSApp activateIgnoringOtherApps:YES];
+    if (self.pendingDeepLinkURL) {
+        NSURL *url = self.pendingDeepLinkURL;
+        self.pendingDeepLinkURL = nil;
+        [self.mainWindowController handleDeepLinkURL:url];
+    }
+}
+
+- (void)application:(NSApplication *)application openURLs:(NSArray<NSURL *> *)urls {
+    (void)application;
+    NSURL *firstURL = urls.firstObject;
+    if (!firstURL) {
+        return;
+    }
+    if (self.mainWindowController) {
+        [self.mainWindowController handleDeepLinkURL:firstURL];
+    } else {
+        self.pendingDeepLinkURL = firstURL;
+    }
 }
 
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
     (void)sender;
-    if (!self.mainWindowController.isBusy) {
+    if (!self.mainWindowController.isBusy && !self.mainWindowController.window.attachedSheet) {
+        return NSTerminateNow;
+    }
+    if (!self.mainWindowController.isBusy && self.mainWindowController.window.attachedSheet) {
+        // Allow quitting cleanly when the Send Logs sheet is idle; block only if active work is running
+        if (![self.mainWindowController.window.delegate windowShouldClose:self.mainWindowController.window]) {
+            return NSTerminateCancel;
+        }
         return NSTerminateNow;
     }
     NSAlert *alert = [[NSAlert alloc] init];
     alert.alertStyle = NSAlertStyleInformational;
-    alert.messageText = @"Diagnostics Collection In Progress";
+    alert.messageText = @"Diagnostics Task In Progress";
     alert.informativeText = @"Please wait for the current diagnostics task to finish before quitting PatchCraft Diagnostics.";
     [alert addButtonWithTitle:@"OK"];
     [alert runModal];

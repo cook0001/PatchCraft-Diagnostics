@@ -34,5 +34,16 @@
     <string>NSApplication</string>
     <key>NSRequiresAquaSystemAppearance</key>
     <false/>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key>
+            <string>dev.patchcraft.diagnostics.deeplink</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>patchcraft-diag</string>
+            </array>
+        </dict>
+    </array>
 </dict>
 </plist>

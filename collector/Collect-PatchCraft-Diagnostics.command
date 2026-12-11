@@ -12,7 +12,7 @@
 emulate -L zsh
 setopt NULL_GLOB
 
-SCRIPT_VERSION="1.2.0"
+SCRIPT_VERSION="1.3.0"
 SCRIPT_PATH="${0:A}"
 SCRIPT_DIR="${SCRIPT_PATH:h}"
 
@@ -51,6 +51,30 @@ OPENCORE_LOGS_ONLY_DIR=""
 OPENCORE_LOGS_OWNER=""
 OWNER_UID_GID=""
 PROGRESS_LOG=""
+UPLOAD_ENABLED=0
+UPLOAD_FILE=""
+UPLOAD_URL=""
+UPLOAD_REPO=""
+UPLOAD_ISSUE=""
+UPLOAD_CODE=""
+UPLOAD_ENDPOINT="${PATCHCRAFT_UPLOAD_ENDPOINT:-https://logs.patchcraft.dev}"
+UPLOAD_KEY_ID="${PATCHCRAFT_UPLOAD_KEY_ID:-pc-log-2026-01}"
+UPLOAD_PUBKEY_PATH="${PATCHCRAFT_UPLOAD_PUBKEY:-}"
+UPLOAD_MAX_BYTES=262144000
+UPLOAD_CHUNK_BYTES=16777216
+UPLOAD_EMBEDDED_PUBKEY='
+-----BEGIN PUBLIC KEY-----
+MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAq8kUzlmN5OYgVq1Dlls5
+6nX4CiRm0iMOhBhPZKDuHFl57mHsNNnoz22A7+Bo8GjW0mDZno5qamB2tI7NDkdK
+YBJ4p0V+F558RBvWfqmRX6WJJjSEzT2SCp0MIY4yabIfYh6Zi7jecJauuJPTt305
+yPPhcE/EYWzYBYsuQ4a4oMR+JmbmQNdYpMUfsZBGcECct027i46Ggm0XRwqT8cvN
+GaAhYs/71nDASQo6y0dlFgS7p64MWlJzpKjRNaDlzeeTwzfD3U9cxn3W97bqE0ZQ
+s1N3U3ffMH/NvB4ozJw2Oc70HkapeHtUZpId637BHUGh6K6BBIQuGdXc7n5e4BAc
+cMXXy6+DRBusZhnqyPMt9H4b65I5ucDcvA9U1AbrLTU96FhN6rwWFrovlYTkZjAd
+gK4hL9W7A9XTsJUkbOF9mmm/BVtHpyoOLZZ9JUzpw0isyLcQWV0a2jqUMck8K1W+
+cHNhbEWO3kCPvpydUUIaHxBqtznheCddpJSttMAwDqhHAgMBAAE=
+-----END PUBLIC KEY-----
+'
 INSTALLER_STAGE_DATA_FOUND=0
 INSTALLER_LOG_COUNT=0
 INSTALLER_USB_COUNT=0
@@ -135,6 +159,16 @@ Options:
   --non-interactive, --yes  Disable interactive prompts and use flags/defaults
   --no-reveal               Do not reveal output archive in Finder
   --terminal                Use Terminal prompts instead of native macOS dialogs
+  --upload                  Encrypt (.pcenc v1) and upload the collected single-archive
+                            .zip privately (forces --no-split; macOS 11+ LibreSSL CLI)
+  --upload-file PATH        Skip collection and encrypt+upload an existing .zip bundle
+  --upload-url URL          Target GitHub Issue/PR URL (or owner/repo#number)
+  --upload-repo OWNER/REPO  Target GitHub repository slug (use with --upload-issue)
+  --upload-issue N          Target GitHub Issue or PR number
+  --upload-code CODE        Maintainer-issued one-time upload code (skips GitHub login)
+  --upload-endpoint URL     Override upload server endpoint (HTTPS or localhost/127.0.0.1)
+  --upload-pubkey PATH      Override recipient RSA SPKI public key PEM path
+  --upload-key-id ID        Override recipient key_id (default: pc-log-2026-01)
   -h, --help                Show this help and exit
 EOF
 }
@@ -3061,6 +3095,628 @@ package_archives() {
     fi
 }
 
+upload_validate_endpoint() {
+    local ep="$1"
+    ep="${ep%/}"
+    if [[ "$ep" == *'@'* || "$ep" == *[[:space:]]* ]]; then
+        return 1
+    fi
+    if [[ "$ep" == https://* && ${#ep} -gt 8 ]]; then
+        return 0
+    fi
+    if [[ "$ep" =~ '^http://(127\.0\.0\.1|localhost)(:[0-9]+)?$' ]]; then
+        return 0
+    fi
+    return 1
+}
+
+upload_valid_repo_slug() {
+    [[ "$1" =~ '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$' && "$1" != *"/."* && "$1" != *"/.." && "$1" != "."* && "$1" != ".."* ]]
+}
+
+upload_valid_key_id() {
+    [[ "$1" =~ '^[A-Za-z0-9._-]{1,64}$' ]]
+}
+
+upload_valid_code() {
+    [[ "$1" =~ '^[A-Za-z0-9_-]{6,128}$' ]]
+}
+
+upload_parse_github_target() {
+    local raw="$1"
+    raw="$(print -r -- "$raw" | /usr/bin/sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+    if [[ "$raw" =~ '^https?://(www\.)?github\.com/([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)/(issues|pull)/([0-9]+)(/.*|\?.*|#.*)?$' ]]; then
+        UPLOAD_REPO="${match[2]}/${match[3]}"
+        UPLOAD_ISSUE="${match[5]}"
+        return 0
+    fi
+    if [[ "$raw" =~ '^([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)#([0-9]+)$' ]]; then
+        UPLOAD_REPO="${match[1]}"
+        UPLOAD_ISSUE="${match[2]}"
+        return 0
+    fi
+    return 1
+}
+
+upload_json_escape() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//$'\n'/ }"
+    s="${s//$'\r'/ }"
+    s="${s//$'\t'/ }"
+    print -rn -- "$s"
+}
+
+upload_json_str() {
+    local json="$1" key="$2"
+    print -r -- "$json" | LC_ALL=C /usr/bin/awk -v k="$key" '
+    {
+        pat = "\"" k "\"[[:space:]]*:[[:space:]]*\""
+        if (match($0, pat)) {
+            rest = substr($0, RSTART + RLENGTH)
+            out = ""
+            esc = 0
+            for (i = 1; i <= length(rest); i++) {
+                ch = substr(rest, i, 1)
+                if (esc) {
+                    if (ch == "n") out = out "\n"
+                    else if (ch == "t") out = out "\t"
+                    else out = out ch
+                    esc = 0
+                } else if (ch == "\\") {
+                    esc = 1
+                } else if (ch == "\"") {
+                    print out
+                    exit 0
+                } else {
+                    out = out ch
+                }
+            }
+        }
+    }'
+}
+
+upload_json_int() {
+    local json="$1" key="$2"
+    print -r -- "$json" | LC_ALL=C /usr/bin/awk -v k="$key" '
+    {
+        pat = "\"" k "\"[[:space:]]*:[[:space:]]*[0-9]+"
+        if (match($0, pat)) {
+            seg = substr($0, RSTART, RLENGTH)
+            sub(/^[^:]*:[[:space:]]*/, "", seg)
+            print seg
+            exit 0
+        }
+    }'
+}
+
+upload_json_bool() {
+    local json="$1" key="$2"
+    print -r -- "$json" | LC_ALL=C /usr/bin/awk -v k="$key" '
+    {
+        pat = "\"" k "\"[[:space:]]*:[[:space:]]*(true|false)"
+        if (match($0, pat)) {
+            seg = substr($0, RSTART, RLENGTH)
+            sub(/^[^:]*:[[:space:]]*/, "", seg)
+            print seg
+            exit 0
+        }
+    }'
+}
+
+upload_json_int_array_has() {
+    local json="$1" key="$2" needle="$3"
+    local arr
+    arr="$(print -r -- "$json" | /usr/bin/tr '\r\n' '  ' | LC_ALL=C /usr/bin/awk -v k="$key" '
+    {
+        pat = "\"" k "\"[[:space:]]*:[[:space:]]*\\[[^]]*\\]"
+        if (match($0, pat)) {
+            seg = substr($0, RSTART, RLENGTH)
+            sub(/^[^[]*\[/, "", seg)
+            sub(/\].*$/, "", seg)
+            gsub(/[[:space:]]/, "", seg)
+            print "," seg ","
+            exit 0
+        }
+    }')"
+    [[ "$arr" == *",$needle,"* ]]
+}
+
+upload_hex_to_bin() {
+    local h="$1" i=1 n=${#1} out=""
+    while (( i <= n )); do
+        out+="\\x${h[i,i+1]}"
+        (( i += 2 ))
+    done
+    print -n -- "$out"
+}
+
+upload_u16_be() {
+    local v="$1"
+    upload_hex_to_bin "$(printf '%04x' "$v")"
+}
+
+upload_prepare_pubkey() {
+    local dest_pem="$1"
+    local src_text=""
+    if [[ -n "$UPLOAD_PUBKEY_PATH" ]]; then
+        if [[ ! -r "$UPLOAD_PUBKEY_PATH" ]]; then
+            print -r -- "Upload error: recipient public key not readable: $UPLOAD_PUBKEY_PATH" >&2
+            return 1
+        fi
+        src_text="$(/bin/cat "$UPLOAD_PUBKEY_PATH")"
+    else
+        src_text="$UPLOAD_EMBEDDED_PUBKEY"
+    fi
+
+    if [[ "$src_text" != *"-----BEGIN PUBLIC KEY-----"* || "$src_text" != *"-----END PUBLIC KEY-----"* ]]; then
+        print -r -- "Upload error: recipient public key is not configured in this script." >&2
+        print -r -- "Configure the release public key or pass --upload-pubkey /path/to/pub.pem for testing." >&2
+        return 1
+    fi
+
+    (
+        umask 077
+        print -r -- "$src_text" | /usr/bin/awk '/^-----BEGIN PUBLIC KEY-----$/,/^-----END PUBLIC KEY-----$/' > "$dest_pem"
+    )
+    [[ -s "$dest_pem" ]]
+}
+
+upload_probe_libressl_oaep() {
+    local pub_pem="$1" probe_dir="$2"
+    (umask 077; printf '0123456789abcdef' > "$probe_dir/oaep_probe.in")
+    if ! /usr/bin/openssl pkeyutl -encrypt -pubin -inkey "$pub_pem" \
+        -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -pkeyopt rsa_mgf1_md:sha256 \
+        -in "$probe_dir/oaep_probe.in" -out "$probe_dir/oaep_probe.out" >/dev/null 2>&1; then
+        /bin/rm -f "$probe_dir/oaep_probe.in" "$probe_dir/oaep_probe.out"
+        print -r -- "Upload error: stock /usr/bin/openssl on this macOS version does not support RSA-OAEP-SHA256 in CLI mode (requires macOS 11+ LibreSSL)." >&2
+        print -r -- "Your diagnostic .zip is saved locally. Upload it with PatchCraft Diagnostics.app (supports macOS 10.13+) or https://logs.patchcraft.dev." >&2
+        return 1
+    fi
+    /bin/rm -f "$probe_dir/oaep_probe.in" "$probe_dir/oaep_probe.out"
+    return 0
+}
+
+upload_encrypt_pcenc() {
+    local in_zip="$1" out_pcenc="$2" pub_pem="$3" key_id="$4" content_type="$5" enc_dir="$6"
+    local enc_key_hex mac_key_hex iv_hex wrapped_len
+    enc_key_hex="$(/usr/bin/openssl rand -hex 32)" || return 1
+    mac_key_hex="$(/usr/bin/openssl rand -hex 32)" || return 1
+    iv_hex="$(/usr/bin/openssl rand -hex 16)" || return 1
+
+    (
+        umask 077
+        upload_hex_to_bin "${enc_key_hex}${mac_key_hex}" > "$enc_dir/key_blob.bin"
+    )
+    if ! /usr/bin/openssl pkeyutl -encrypt -pubin -inkey "$pub_pem" \
+        -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -pkeyopt rsa_mgf1_md:sha256 \
+        -in "$enc_dir/key_blob.bin" -out "$enc_dir/wrapped.bin" >/dev/null 2>&1; then
+        /bin/rm -f "$enc_dir/key_blob.bin" "$enc_dir/wrapped.bin"
+        print -r -- "Upload error: RSA-OAEP-SHA256 key wrap failed." >&2
+        return 1
+    fi
+    /bin/rm -f "$enc_dir/key_blob.bin"
+
+    wrapped_len="$(/usr/bin/stat -f%z "$enc_dir/wrapped.bin" 2>/dev/null || echo 0)"
+    if (( wrapped_len < 256 || wrapped_len > 1024 )); then
+        /bin/rm -f "$enc_dir/wrapped.bin"
+        print -r -- "Upload error: unexpected wrapped key size ($wrapped_len)." >&2
+        return 1
+    fi
+
+    (
+        umask 077
+        {
+            print -n -- 'PCENC01\x00'
+            upload_u16_be 1
+            upload_u16_be 1
+            upload_u16_be "${#key_id}"
+            print -rn -- "$key_id"
+            upload_u16_be "${#content_type}"
+            print -rn -- "$content_type"
+            upload_u16_be "$wrapped_len"
+            /bin/cat "$enc_dir/wrapped.bin"
+            upload_hex_to_bin "$iv_hex"
+        } > "$enc_dir/header.bin"
+    )
+    /bin/rm -f "$enc_dir/wrapped.bin"
+
+    if ! (umask 077; /usr/bin/openssl enc -aes-256-cbc -K "$enc_key_hex" -iv "$iv_hex" -in "$in_zip" -out "$enc_dir/cipher.bin" >/dev/null 2>&1); then
+        /bin/rm -f "$enc_dir/header.bin" "$enc_dir/cipher.bin"
+        print -r -- "Upload error: AES-256-CBC encryption failed." >&2
+        return 1
+    fi
+
+    if ! (umask 077; /bin/cat "$enc_dir/header.bin" "$enc_dir/cipher.bin" | /usr/bin/openssl dgst -sha256 -mac HMAC -macopt "hexkey:${mac_key_hex}" -binary > "$enc_dir/hmac.bin" 2>/dev/null); then
+        /bin/rm -f "$enc_dir/header.bin" "$enc_dir/cipher.bin" "$enc_dir/hmac.bin"
+        print -r -- "Upload error: HMAC-SHA256 authentication failed." >&2
+        return 1
+    fi
+
+    (
+        umask 077
+        /bin/cat "$enc_dir/header.bin" "$enc_dir/cipher.bin" "$enc_dir/hmac.bin" > "$out_pcenc"
+    )
+    /bin/rm -f "$enc_dir/header.bin" "$enc_dir/cipher.bin" "$enc_dir/hmac.bin"
+    [[ -s "$out_pcenc" ]]
+}
+
+upload_slice_chunk() {
+    local src="$1" dst="$2" idx="$3" chunk_size="$4"
+    if (( chunk_size % 1048576 == 0 )); then
+        local mb=$(( chunk_size / 1048576 ))
+        /bin/dd if="$src" of="$dst" bs=1048576 skip=$(( idx * mb )) count="$mb" 2>/dev/null
+    elif (( chunk_size % 1024 == 0 )); then
+        local kb=$(( chunk_size / 1024 ))
+        /bin/dd if="$src" of="$dst" bs=1024 skip=$(( idx * kb )) count="$kb" 2>/dev/null
+    else
+        /bin/dd if="$src" of="$dst" bs=1 skip=$(( idx * chunk_size )) count="$chunk_size" 2>/dev/null
+    fi
+}
+
+upload_http_json() {
+    local method="$1" url="$2" body="$3" auth_hdr="$4" out_body="$5"
+    local -a curl_args
+    curl_args=( -sS --max-time 60 -X "$method" -H "Accept: application/json" -o "$out_body" -w "%{http_code}" )
+    if [[ -n "$auth_hdr" ]]; then
+        curl_args+=( -H "$auth_hdr" )
+    fi
+    if [[ -n "$body" ]]; then
+        curl_args+=( -H "Content-Type: application/json" --data-raw "$body" )
+    fi
+    /usr/bin/curl "${curl_args[@]}" "$url"
+}
+
+upload_error_summary() {
+    local resp_body="$1" http_code="$2"
+    local err_msg err_code
+    err_msg="$(upload_json_str "$resp_body" "error")"
+    err_code="$(upload_json_str "$resp_body" "code")"
+    if [[ -n "$err_msg" && -n "$err_code" ]]; then
+        print -r -- "$err_msg ($err_code)"
+    elif [[ -n "$err_msg" ]]; then
+        print -r -- "$err_msg"
+    elif [[ -n "$err_code" ]]; then
+        print -r -- "$err_code"
+    else
+        print -r -- "HTTP $http_code"
+    fi
+}
+
+upload_device_flow_auth() {
+    local endpoint="$1" work="$2"
+    local start_body http_code start_json sess_id user_code verify_uri interval expires_in
+    start_body="{\"client\":\"patchcraft-diagnostics-cli\",\"client_version\":\"$(upload_json_escape "$SCRIPT_VERSION")\"}"
+    http_code="$(upload_http_json "POST" "${endpoint}/v1/auth/device/start" "$start_body" "" "$work/auth_start.json")" || {
+        print -r -- "Upload error: could not reach ${endpoint}/v1/auth/device/start" >&2
+        return 1
+    }
+    start_json="$(/bin/cat "$work/auth_start.json" 2>/dev/null || echo "")"
+    if [[ "$http_code" != "200" ]]; then
+        print -r -- "Upload error: GitHub sign-in start failed: $(upload_error_summary "$start_json" "$http_code")" >&2
+        return 1
+    fi
+
+    sess_id="$(upload_json_str "$start_json" "device_session_id")"
+    user_code="$(upload_json_str "$start_json" "user_code")"
+    verify_uri="$(upload_json_str "$start_json" "verification_uri")"
+    interval="$(upload_json_int "$start_json" "interval")"
+    expires_in="$(upload_json_int "$start_json" "expires_in")"
+    [[ -z "$interval" || "$interval" -lt 1 ]] && interval=5
+    [[ -z "$expires_in" || "$expires_in" -lt 30 ]] && expires_in=900
+    if [[ -z "$sess_id" || -z "$user_code" || -z "$verify_uri" ]]; then
+        print -r -- "Upload error: incomplete GitHub Device Flow response." >&2
+        return 1
+    fi
+
+    print -r -- ""
+    print -r -- "GitHub Sign-In Required (Device Flow):"
+    print -r -- "  1. Open on this Mac, your phone, or another device: $verify_uri"
+    print -r -- "  2. Enter one-time code: $user_code"
+    print -r -- "Waiting for authorization..."
+
+    local start_ts now_ts poll_body poll_code poll_json poll_status tok login
+    start_ts="$(/bin/date +%s)"
+    poll_body="{\"device_session_id\":\"$(upload_json_escape "$sess_id")\"}"
+    while true; do
+        /bin/sleep "$interval"
+        now_ts="$(/bin/date +%s)"
+        if (( now_ts - start_ts > expires_in )); then
+            print -r -- "Upload error: GitHub Device Flow code expired." >&2
+            return 1
+        fi
+        poll_code="$(upload_http_json "POST" "${endpoint}/v1/auth/device/poll" "$poll_body" "" "$work/auth_poll.json")" || continue
+        poll_json="$(/bin/cat "$work/auth_poll.json" 2>/dev/null || echo "")"
+        if [[ "$poll_code" != "200" ]]; then
+            print -r -- "Upload error: GitHub sign-in poll failed: $(upload_error_summary "$poll_json" "$poll_code")" >&2
+            return 1
+        fi
+        poll_status="$(upload_json_str "$poll_json" "status")"
+        case "$poll_status" in
+            authorized)
+                tok="$(upload_json_str "$poll_json" "upload_token")"
+                login="$(upload_json_str "$poll_json" "github_login")"
+                if [[ -z "$tok" ]]; then
+                    print -r -- "Upload error: authorized response missing upload_token." >&2
+                    return 1
+                fi
+                UPLOAD_SESSION_TOKEN="$tok"
+                print -r -- "Signed in as @${login:-github-user} (ephemeral session token kept in memory only)."
+                return 0
+                ;;
+            slow_down)
+                (( interval += 5 ))
+                ;;
+            expired_token)
+                print -r -- "Upload error: GitHub authorization code expired." >&2
+                return 1
+                ;;
+            access_denied)
+                print -r -- "Upload error: GitHub authorization was denied." >&2
+                return 1
+                ;;
+            *)
+                ;;
+        esac
+    done
+}
+
+upload_inspect_zip_redacted() {
+    local zip_path="$1"
+    local entry manifest
+    entry="$(/usr/bin/unzip -Z1 "$zip_path" 2>/dev/null | /usr/bin/awk '$0 == "manifest.json" || $0 ~ /^[^\/]+\/manifest\.json$/ { print; exit }')"
+    [[ -z "$entry" ]] && return 1
+    manifest="$(/usr/bin/unzip -p "$zip_path" "$entry" 2>/dev/null || echo "")"
+    local flag
+    flag="$(upload_json_bool "$manifest" "identifiers_redacted")"
+    if [[ "$flag" == "true" ]]; then
+        print -r -- "1"
+        return 0
+    elif [[ "$flag" == "false" ]]; then
+        print -r -- "0"
+        return 0
+    fi
+    return 1
+}
+
+upload_bundle_file() {
+    local zip_path="$1" redacted_flag="$2" stage_text="$3" mac_model="$4"
+    if [[ ! -f "$zip_path" ]]; then
+        print -r -- "Upload error: bundle archive not found: $zip_path" >&2
+        return 1
+    fi
+
+    local endpoint="${UPLOAD_ENDPOINT%/}"
+    if ! upload_validate_endpoint "$endpoint"; then
+        print -r -- "Upload error: endpoint must use HTTPS (or http://127.0.0.1 / localhost): $endpoint" >&2
+        return 1
+    fi
+    if ! upload_valid_key_id "$UPLOAD_KEY_ID"; then
+        print -r -- "Upload error: invalid recipient key_id: $UPLOAD_KEY_ID" >&2
+        return 1
+    fi
+
+    if [[ -n "$UPLOAD_URL" ]]; then
+        if ! upload_parse_github_target "$UPLOAD_URL"; then
+            print -r -- "Upload error: invalid --upload-url (expected https://github.com/owner/repo/issues/N or owner/repo#N)." >&2
+            return 1
+        fi
+    fi
+
+    if [[ -z "$UPLOAD_CODE" && ( -z "$UPLOAD_REPO" || -z "$UPLOAD_ISSUE" ) ]]; then
+        if [[ $NON_INTERACTIVE -eq 0 ]]; then
+            local target_in=""
+            print -r -- ""
+            print -rn -- "Enter GitHub Issue/PR URL (or owner/repo#N), or a maintainer upload code: "
+            IFS= read -r target_in
+            if upload_parse_github_target "$target_in"; then
+                :
+            elif upload_valid_code "$target_in"; then
+                UPLOAD_CODE="$target_in"
+            else
+                print -r -- "Upload error: unrecognized GitHub Issue/PR URL or upload code." >&2
+                return 1
+            fi
+        else
+            print -r -- "Upload error: specify --upload-url, --upload-repo + --upload-issue, or --upload-code." >&2
+            return 1
+        fi
+    fi
+
+    if [[ -n "$UPLOAD_CODE" ]]; then
+        if ! upload_valid_code "$UPLOAD_CODE"; then
+            print -r -- "Upload error: invalid --upload-code format." >&2
+            return 1
+        fi
+    else
+        if ! upload_valid_repo_slug "$UPLOAD_REPO" || [[ "$UPLOAD_ISSUE" != <-> || "$UPLOAD_ISSUE" -le 0 ]]; then
+            print -r -- "Upload error: invalid GitHub target ($UPLOAD_REPO #$UPLOAD_ISSUE)." >&2
+            return 1
+        fi
+    fi
+
+    local up_work
+    up_work="$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/patchcraft-upload.XXXXXX")"
+    /bin/chmod 700 "$up_work"
+    cleanup_upload() {
+        [[ -n "${up_work:-}" && -d "$up_work" ]] && /bin/rm -rf "$up_work"
+    }
+    trap 'cleanup_upload; exit 130' INT TERM
+
+    local pub_pem="$up_work/recipient_pub.pem"
+    if ! upload_prepare_pubkey "$pub_pem"; then
+        cleanup_upload
+        return 1
+    fi
+    if ! upload_probe_libressl_oaep "$pub_pem" "$up_work"; then
+        cleanup_upload
+        return 1
+    fi
+
+    # Optional preflight /v1/info (UX limits + early retired-key check)
+    local info_code info_json srv_max srv_chunk
+    info_code="$(upload_http_json "GET" "${endpoint}/v1/info" "" "" "$up_work/info.json" 2>/dev/null || echo 000)"
+    if [[ "$info_code" == "200" ]]; then
+        info_json="$(/bin/cat "$up_work/info.json" 2>/dev/null || echo "")"
+        srv_max="$(upload_json_int "$info_json" "max_upload_bytes")"
+        srv_chunk="$(upload_json_int "$info_json" "chunk_size_bytes")"
+        [[ -n "$srv_max" && "$srv_max" -gt 0 ]] && UPLOAD_MAX_BYTES="$srv_max"
+        [[ -n "$srv_chunk" && "$srv_chunk" -gt 0 ]] && UPLOAD_CHUNK_BYTES="$srv_chunk"
+        if [[ "$info_json" == *'"accepted_key_ids"'* && "$info_json" != *"\"$UPLOAD_KEY_ID\""* ]]; then
+            print -r -- "Upload error: pinned key '$UPLOAD_KEY_ID' is retired on $endpoint. Download the latest Collect-PatchCraft-Diagnostics.command." >&2
+            cleanup_upload
+            return 1
+        fi
+    fi
+
+    local base_name pcenc_name pcenc_path
+    base_name="${zip_path:t}"
+    pcenc_name="${base_name}.pcenc"
+    pcenc_path="$up_work/$pcenc_name"
+
+    print -r -- "Encrypting $base_name locally (.pcenc v1, key $UPLOAD_KEY_ID)..."
+    if ! upload_encrypt_pcenc "$zip_path" "$pcenc_path" "$pub_pem" "$UPLOAD_KEY_ID" "application/zip" "$up_work"; then
+        cleanup_upload
+        return 1
+    fi
+
+    local total_bytes pcenc_sha
+    total_bytes="$(/usr/bin/stat -f%z "$pcenc_path" 2>/dev/null || echo 0)"
+    pcenc_sha="$(/usr/bin/shasum -a 256 "$pcenc_path" | /usr/bin/awk '{print $1}')"
+    if (( total_bytes <= 0 || total_bytes > UPLOAD_MAX_BYTES )); then
+        print -r -- "Upload error: encrypted archive size ($total_bytes bytes) exceeds server max ($UPLOAD_MAX_BYTES bytes)." >&2
+        cleanup_upload
+        return 1
+    fi
+
+    local auth_hdr=""
+    UPLOAD_SESSION_TOKEN=""
+    if [[ -n "$UPLOAD_CODE" ]]; then
+        auth_hdr="X-Upload-Code: $UPLOAD_CODE"
+    else
+        if ! upload_device_flow_auth "$endpoint" "$up_work"; then
+            cleanup_upload
+            return 1
+        fi
+        auth_hdr="Authorization: Bearer $UPLOAD_SESSION_TOKEN"
+    fi
+
+    local target_json redacted_json init_body init_code init_json
+    if [[ -n "$UPLOAD_CODE" ]]; then
+        target_json='{"type":"upload_code"}'
+    else
+        target_json="{\"type\":\"github_issue\",\"repo\":\"$(upload_json_escape "$UPLOAD_REPO")\",\"number\":$UPLOAD_ISSUE}"
+    fi
+    redacted_json="false"
+    [[ "$redacted_flag" -eq 1 ]] && redacted_json="true"
+
+    init_body="{\"target\":${target_json},\"filename\":\"$(upload_json_escape "$pcenc_name")\",\"total_bytes\":${total_bytes},\"sha256\":\"${pcenc_sha}\",\"content_type\":\"application/zip\",\"envelope_version\":1,\"key_id\":\"$(upload_json_escape "$UPLOAD_KEY_ID")\",\"redacted_identifiers\":${redacted_json},\"client\":\"patchcraft-diagnostics-cli\",\"client_version\":\"$(upload_json_escape "$SCRIPT_VERSION")\",\"stage\":\"$(upload_json_escape "$stage_text")\",\"mac_model\":\"$(upload_json_escape "$mac_model")\"}"
+
+    print -r -- "Initializing encrypted upload to $endpoint..."
+    init_code="$(upload_http_json "POST" "${endpoint}/v1/uploads" "$init_body" "$auth_hdr" "$up_work/init.json")" || {
+        print -r -- "Upload error: failed to initialize upload." >&2
+        cleanup_upload
+        return 1
+    }
+    init_json="$(/bin/cat "$up_work/init.json" 2>/dev/null || echo "")"
+    if [[ "$init_code" != "200" && "$init_code" != "201" ]]; then
+        print -r -- "Upload error: $(upload_error_summary "$init_json" "$init_code")" >&2
+        cleanup_upload
+        return 1
+    fi
+
+    local upload_id chunk_size total_chunks
+    upload_id="$(upload_json_str "$init_json" "upload_id")"
+    chunk_size="$(upload_json_int "$init_json" "chunk_size_bytes")"
+    total_chunks="$(upload_json_int "$init_json" "total_chunks")"
+    [[ -z "$chunk_size" || "$chunk_size" -le 0 ]] && chunk_size="$UPLOAD_CHUNK_BYTES"
+    if [[ -z "$upload_id" ]]; then
+        print -r -- "Upload error: server did not return upload_id." >&2
+        cleanup_upload
+        return 1
+    fi
+    if [[ -z "$total_chunks" || "$total_chunks" -le 0 ]]; then
+        total_chunks=$(( (total_bytes + chunk_size - 1) / chunk_size ))
+    fi
+
+    local idx=0 chunk_file="$up_work/chunk.part" chunk_sha put_code put_json attempt chunk_ok
+    while (( idx < total_chunks )); do
+        if upload_json_int_array_has "$init_json" "received_chunks" "$idx"; then
+            print -r -- "Resuming — chunk $(( idx + 1 ))/$total_chunks already uploaded."
+            (( idx++ ))
+            continue
+        fi
+        upload_slice_chunk "$pcenc_path" "$chunk_file" "$idx" "$chunk_size" || {
+            print -r -- "Upload error: failed reading chunk $idx." >&2
+            cleanup_upload
+            return 1
+        }
+        chunk_sha="$(/usr/bin/shasum -a 256 "$chunk_file" | /usr/bin/awk '{print $1}')"
+        chunk_ok=0
+        for attempt in 1 2 3; do
+            print -r -- "Uploading encrypted chunk $(( idx + 1 ))/$total_chunks (attempt $attempt/3)..."
+            put_code="$(/usr/bin/curl -sS --max-time 90 -X PUT \
+                -H "$auth_hdr" \
+                -H "Content-Type: application/octet-stream" \
+                -H "Accept: application/json" \
+                -H "X-Chunk-SHA256: $chunk_sha" \
+                --data-binary "@$chunk_file" \
+                -o "$up_work/put.json" \
+                -w "%{http_code}" \
+                "${endpoint}/v1/uploads/${upload_id}/chunks/${idx}")" || put_code="000"
+            put_json="$(/bin/cat "$up_work/put.json" 2>/dev/null || echo "")"
+            if [[ "$put_code" == "200" || "$put_code" == "201" || "$put_code" == "204" ]]; then
+                chunk_ok=1
+                break
+            fi
+            if [[ "$put_code" =~ '^4[0-9][0-9]$' && "$put_code" != "408" && "$put_code" != "429" && "$put_json" != *"chunk_checksum_mismatch"* ]]; then
+                print -r -- "Upload error on chunk $idx: $(upload_error_summary "$put_json" "$put_code")" >&2
+                cleanup_upload
+                return 1
+            fi
+            (( attempt < 3 )) && /bin/sleep "$attempt"
+        done
+        /bin/rm -f "$chunk_file"
+        if (( chunk_ok == 0 )); then
+            print -r -- "Upload error: chunk $idx failed after 3 attempts ($(upload_error_summary "$put_json" "$put_code"))." >&2
+            cleanup_upload
+            return 1
+        fi
+        (( idx++ ))
+    done
+
+    print -r -- "Finalizing upload..."
+    local comp_code comp_json ref_id gh_posted gh_url
+    comp_code="$(upload_http_json "POST" "${endpoint}/v1/uploads/${upload_id}/complete" "{}" "$auth_hdr" "$up_work/complete.json")" || {
+        print -r -- "Upload error: failed to finalize upload." >&2
+        cleanup_upload
+        return 1
+    }
+    comp_json="$(/bin/cat "$up_work/complete.json" 2>/dev/null || echo "")"
+    if [[ "$comp_code" != "200" && "$comp_code" != "201" ]]; then
+        print -r -- "Upload error: finalize failed: $(upload_error_summary "$comp_json" "$comp_code")" >&2
+        cleanup_upload
+        return 1
+    fi
+
+    ref_id="$(upload_json_str "$comp_json" "reference_id")"
+    gh_posted="$(upload_json_bool "$comp_json" "github_comment_posted")"
+    gh_url="$(upload_json_str "$comp_json" "github_comment_url")"
+    trap - INT TERM
+    cleanup_upload
+
+    print -r -- ""
+    print -r -- "Private encrypted upload complete:"
+    print -r -- "  UPLOAD_REFERENCE_ID: $ref_id"
+    if [[ "$gh_posted" == "true" && -n "$gh_url" ]]; then
+        print -r -- "  GitHub comment posted: $gh_url"
+    else
+        print -r -- "  Share this Upload ID in your GitHub issue or Discord thread: $ref_id"
+    fi
+    return 0
+}
+
 main() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -3160,6 +3816,48 @@ main() {
                 FORCE_TERMINAL=1
                 shift
                 ;;
+            --upload)
+                UPLOAD_ENABLED=1
+                SPLIT_MB=0
+                shift
+                ;;
+            --upload-file)
+                UPLOAD_FILE="${2:-}"
+                UPLOAD_ENABLED=1
+                shift 2
+                ;;
+            --upload-url)
+                UPLOAD_URL="${2:-}"
+                UPLOAD_ENABLED=1
+                SPLIT_MB=0
+                shift 2
+                ;;
+            --upload-repo)
+                UPLOAD_REPO="${2:-}"
+                shift 2
+                ;;
+            --upload-issue)
+                UPLOAD_ISSUE="${2:-}"
+                shift 2
+                ;;
+            --upload-code)
+                UPLOAD_CODE="${2:-}"
+                UPLOAD_ENABLED=1
+                SPLIT_MB=0
+                shift 2
+                ;;
+            --upload-endpoint)
+                UPLOAD_ENDPOINT="${2:-}"
+                shift 2
+                ;;
+            --upload-pubkey)
+                UPLOAD_PUBKEY_PATH="${2:-}"
+                shift 2
+                ;;
+            --upload-key-id)
+                UPLOAD_KEY_ID="${2:-}"
+                shift 2
+                ;;
             -h|--help)
                 usage
                 exit 0
@@ -3174,6 +3872,19 @@ main() {
 
     if [[ -n "$OPENCORE_LOGS_ONLY_DIR" ]]; then
         run_opencore_logs_only "$OPENCORE_LOGS_ONLY_DIR"
+    fi
+
+    if [[ -n "$UPLOAD_FILE" ]]; then
+        local standalone_model standalone_redacted
+        standalone_model="$(nvram_get_clean "4D1FDA02-38C7-4A6A-9CC6-4BCCA8B30102:oem-product" || /usr/sbin/sysctl -n hw.model 2>/dev/null || echo "unknown-model")"
+        standalone_redacted="$REDACT_IDENTIFIERS"
+        if [[ $standalone_redacted -eq 0 ]]; then
+            local detected_red
+            detected_red="$(upload_inspect_zip_redacted "$UPLOAD_FILE" 2>/dev/null || echo "")"
+            [[ "$detected_red" == "1" ]] && standalone_redacted=1
+        fi
+        upload_bundle_file "$UPLOAD_FILE" "$standalone_redacted" "$ISSUE_STAGE" "$standalone_model"
+        exit $?
     fi
 
     detect_environment
@@ -3280,6 +3991,14 @@ main() {
         print -r -- "the bundle privately."
     fi
     print -r -- "You can unzip and inspect the bundle before uploading."
+
+    if [[ $UPLOAD_ENABLED -eq 1 && ${#OUTPUT_ARCHIVES[@]} -gt 0 ]]; then
+        print -r -- ""
+        if ! upload_bundle_file "${OUTPUT_ARCHIVES[1]}" "$REDACT_IDENTIFIERS" "$ISSUE_STAGE" "$model_id"; then
+            print -r -- "Local archive remains saved at: ${OUTPUT_ARCHIVES[1]}" >&2
+            exit 1
+        fi
+    fi
 
     if [[ $REVEAL_OUTPUT -eq 1 && $HAS_GUI -eq 1 && ${#OUTPUT_ARCHIVES[@]} -gt 0 ]]; then
         /usr/bin/open --reveal "${OUTPUT_ARCHIVES[1]}" 2>/dev/null || true

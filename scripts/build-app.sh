@@ -6,8 +6,8 @@ REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 DIST_DIR="$REPO_DIR/dist"
 BUILD_DIR="$REPO_DIR/build"
 
-VERSION="${VERSION:-1.2.0}"
-BUILD_NUM="${BUILD_NUM:-4}"
+VERSION="${VERSION:-1.3.0}"
+BUILD_NUM="${BUILD_NUM:-5}"
 SIGN_ID="${PATCHCRAFT_SIGN_IDENTITY:-}"
 RELEASE_MODE=0
 DO_NOTARIZE=0
@@ -91,6 +91,20 @@ if [ "$DO_NOTARIZE" -eq 1 ] && [[ "$SIGN_ID" != "Developer ID Application:"* ]];
   exit 1
 fi
 
+if [ "$RELEASE_MODE" -eq 1 ]; then
+  if ! grep -q '^-----BEGIN PUBLIC KEY-----$' "$REPO_DIR/resources/upload_recipient_pub.pem"; then
+    echo "Error: resources/upload_recipient_pub.pem is not configured with a release RSA public key." >&2
+    echo "Generate an offline RSA-3072/4096 keypair in ~/.config/patchcraft/log-keys/ and install the public SPKI PEM before releasing." >&2
+    exit 1
+  fi
+  RES_PUB_HASH="$(awk '/^-----BEGIN PUBLIC KEY-----$/,/^-----END PUBLIC KEY-----$/' "$REPO_DIR/resources/upload_recipient_pub.pem" | shasum -a 256 | awk '{print $1}')"
+  CLI_PUB_HASH="$(awk '/^-----BEGIN PUBLIC KEY-----$/,/^-----END PUBLIC KEY-----$/' "$REPO_DIR/collector/Collect-PatchCraft-Diagnostics.command" | shasum -a 256 | awk '{print $1}')"
+  if [ "$RES_PUB_HASH" != "$CLI_PUB_HASH" ]; then
+    echo "Error: Embedded public key in collector/Collect-PatchCraft-Diagnostics.command does not match resources/upload_recipient_pub.pem." >&2
+    exit 1
+  fi
+fi
+
 notarize_file() {
   local file_path="$1"
   local label="$2"
@@ -104,6 +118,9 @@ mkdir -p "$BUILD_DIR" "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resourc
 SRCS=(
   "$REPO_DIR/src/main.m"
   "$REPO_DIR/src/PCDDiagnosticsRunner.m"
+  "$REPO_DIR/src/PCDEnvelopeEncryptor.m"
+  "$REPO_DIR/src/PCDUploadClient.m"
+  "$REPO_DIR/src/PCDSendLogsSheetController.m"
   "$REPO_DIR/src/PCDMainWindowController.m"
 )
 
@@ -117,6 +134,7 @@ COMMON_FLAGS=(
   -mmacosx-version-min=10.13
   -isysroot "$SDK_PATH"
   -framework Cocoa
+  -framework Security
 )
 
 echo "Compiling x86_64 slice..."
@@ -146,6 +164,7 @@ install -m 0755 "$REPO_DIR/collector/Collect-PatchCraft-Diagnostics.command" \
   "$APP_BUNDLE/Contents/Resources/Collect-PatchCraft-Diagnostics.command"
 install -m 0755 "$REPO_DIR/tools/triage_bundle.py" \
   "$APP_BUNDLE/Contents/Resources/triage_bundle.py"
+install -m 0644 "$REPO_DIR/resources/upload_recipient_pub.pem" "$APP_BUNDLE/Contents/Resources/upload_recipient_pub.pem"
 install -m 0644 "$REPO_DIR/LICENSE" "$APP_BUNDLE/Contents/Resources/LICENSE"
 install -m 0644 "$REPO_DIR/THIRD-PARTY-NOTICES.txt" "$APP_BUNDLE/Contents/Resources/THIRD-PARTY-NOTICES.txt"
 

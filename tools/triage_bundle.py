@@ -5,10 +5,17 @@ Copyright (c) 2026 Daniel Cook (cook0001). Licensed under BSD 3-Clause (see LICE
 """
 
 import argparse
+import hashlib
+import hmac
 import json
+import os
 import plistlib
 import re
+import shutil
+import struct
+import subprocess
 import sys
+import tempfile
 import urllib.parse
 import zipfile
 import zlib
@@ -150,16 +157,297 @@ ARV_CONTEXT_RE = re.compile(
     re.IGNORECASE,
 )
 
+PCENC_MAGIC = b"PCENC01\x00"
+PCENC_VERSION = 1
+PCENC_CIPHER_SUITE = 1
+PCENC_KEY_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+PCENC_HMAC_LEN = 32
+PCENC_IV_LEN = 16
+PCENC_STREAM_CHUNK = 65536
+DEFAULT_KEY_DIR = Path.home() / ".config" / "patchcraft" / "log-keys"
+
+
+def _openssl_bin() -> str:
+    if Path("/usr/bin/openssl").is_file():
+        return "/usr/bin/openssl"
+    found = shutil.which("openssl")
+    if found:
+        return found
+    raise RuntimeError("openssl binary not found; required to decrypt .pcenc bundles.")
+
+
+def is_pcenc_file(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    if path.suffix.lower() == ".pcenc":
+        return True
+    try:
+        with path.open("rb") as fp:
+            return fp.read(len(PCENC_MAGIC)) == PCENC_MAGIC
+    except OSError:
+        return False
+
+
+def parse_pcenc_header(fp: Any) -> dict[str, Any]:
+    magic = fp.read(len(PCENC_MAGIC))
+    if magic != PCENC_MAGIC:
+        raise ValueError("Invalid .pcenc envelope: magic header mismatch.")
+
+    fixed = fp.read(6)
+    if len(fixed) != 6:
+        raise ValueError("Truncated .pcenc header.")
+    version, cipher_suite, key_id_len = struct.unpack(">HHH", fixed)
+    if version != PCENC_VERSION:
+        raise ValueError(f"Unsupported .pcenc version: {version}")
+    if cipher_suite != PCENC_CIPHER_SUITE:
+        raise ValueError(f"Unsupported .pcenc cipher suite: {cipher_suite}")
+    if not (1 <= key_id_len <= 64):
+        raise ValueError(f"Invalid .pcenc key_id length: {key_id_len}")
+
+    key_id_raw = fp.read(key_id_len)
+    if len(key_id_raw) != key_id_len:
+        raise ValueError("Truncated .pcenc key_id.")
+    try:
+        key_id = key_id_raw.decode("ascii")
+    except UnicodeDecodeError as exc:
+        raise ValueError("Invalid non-ASCII .pcenc key_id.") from exc
+    if not PCENC_KEY_ID_RE.match(key_id) or key_id in (".", ".."):
+        raise ValueError(f"Invalid .pcenc key_id format: {key_id!r}")
+
+    ct_len_raw = fp.read(2)
+    if len(ct_len_raw) != 2:
+        raise ValueError("Truncated .pcenc content_type length.")
+    (content_type_len,) = struct.unpack(">H", ct_len_raw)
+    if not (1 <= content_type_len <= 64):
+        raise ValueError(f"Invalid .pcenc content_type length: {content_type_len}")
+
+    ct_raw = fp.read(content_type_len)
+    if len(ct_raw) != content_type_len:
+        raise ValueError("Truncated .pcenc content_type.")
+    try:
+        content_type = ct_raw.decode("ascii")
+    except UnicodeDecodeError as exc:
+        raise ValueError("Invalid non-ASCII .pcenc content_type.") from exc
+
+    wk_len_raw = fp.read(2)
+    if len(wk_len_raw) != 2:
+        raise ValueError("Truncated .pcenc wrapped_key length.")
+    (wrapped_key_len,) = struct.unpack(">H", wk_len_raw)
+    if not (256 <= wrapped_key_len <= 1024):
+        raise ValueError(f"Invalid .pcenc wrapped_key length: {wrapped_key_len}")
+
+    wrapped_key = fp.read(wrapped_key_len)
+    if len(wrapped_key) != wrapped_key_len:
+        raise ValueError("Truncated .pcenc wrapped_key.")
+
+    iv = fp.read(PCENC_IV_LEN)
+    if len(iv) != PCENC_IV_LEN:
+        raise ValueError("Truncated .pcenc IV.")
+
+    return {
+        "version": version,
+        "cipher_suite": cipher_suite,
+        "key_id": key_id,
+        "content_type": content_type,
+        "wrapped_key": wrapped_key,
+        "iv": iv,
+        "header_len": fp.tell(),
+    }
+
+
+def resolve_pcenc_private_key(
+    key_id: str,
+    private_key: Optional[Path] = None,
+    key_dir: Optional[Path] = None,
+) -> Path:
+    if private_key is not None:
+        p = Path(private_key).expanduser()
+        if not p.is_file():
+            raise FileNotFoundError(f"Private key not found: {p}")
+        return p
+
+    if key_dir is not None:
+        candidate = Path(key_dir).expanduser() / f"{key_id}.pem"
+        if not candidate.is_file():
+            raise FileNotFoundError(f"Private key for key_id '{key_id}' not found in --key-dir: {candidate}")
+        return candidate
+
+    env_priv = os.environ.get("PATCHCRAFT_LOG_PRIVATE_KEY", "").strip()
+    if env_priv:
+        p = Path(env_priv).expanduser()
+        if not p.is_file():
+            raise FileNotFoundError(f"PATCHCRAFT_LOG_PRIVATE_KEY not found: {p}")
+        return p
+
+    env_dir = os.environ.get("PATCHCRAFT_LOG_KEY_DIR", "").strip()
+    search_dir = Path(env_dir).expanduser() if env_dir else DEFAULT_KEY_DIR
+    candidate = search_dir / f"{key_id}.pem"
+    if not candidate.is_file():
+        raise FileNotFoundError(
+            f"Private key for key_id '{key_id}' not found at {candidate}. "
+            "Pass --key-dir, --private-key, or set PATCHCRAFT_LOG_KEY_DIR."
+        )
+    return candidate
+
+
+def decrypt_pcenc_file(
+    src: Path,
+    *,
+    private_key: Optional[Path] = None,
+    key_dir: Optional[Path] = None,
+    decrypt_out: Optional[Path] = None,
+) -> tuple[Path, Optional[Path], dict[str, Any]]:
+    """Decrypt a .pcenc v1 envelope into a 0700 temp file (or decrypt_out with mode 0600).
+
+    Returns (decrypted_path, temp_dir_to_cleanup_or_None, header_metadata).
+    """
+    file_size = src.stat().st_size
+    with src.open("rb") as fp:
+        header = parse_pcenc_header(fp)
+        header_len = header["header_len"]
+        if file_size < header_len + 16 + PCENC_HMAC_LEN:
+            raise ValueError("Truncated .pcenc file: missing ciphertext or HMAC trailer.")
+        ciphertext_len = file_size - header_len - PCENC_HMAC_LEN
+        if ciphertext_len <= 0 or (ciphertext_len % 16) != 0:
+            raise ValueError(f"Invalid .pcenc ciphertext length ({ciphertext_len}); must be a positive multiple of 16.")
+
+        priv_path = resolve_pcenc_private_key(header["key_id"], private_key=private_key, key_dir=key_dir)
+        openssl = _openssl_bin()
+
+        unwrap = subprocess.run(
+            [
+                openssl,
+                "pkeyutl",
+                "-decrypt",
+                "-inkey",
+                str(priv_path),
+                "-pkeyopt",
+                "rsa_padding_mode:oaep",
+                "-pkeyopt",
+                "rsa_oaep_md:sha256",
+                "-pkeyopt",
+                "rsa_mgf1_md:sha256",
+            ],
+            input=header["wrapped_key"],
+            capture_output=True,
+            check=False,
+        )
+        if unwrap.returncode != 0 or len(unwrap.stdout) != 64:
+            detail = unwrap.stderr.decode("utf-8", errors="replace").strip()
+            raise ValueError(
+                f"Failed to unwrap .pcenc key with {priv_path} (key_id={header['key_id']}): "
+                f"{detail or f'unexpected key length {len(unwrap.stdout)}'}"
+            )
+
+        enc_key = unwrap.stdout[:32]
+        mac_key = unwrap.stdout[32:]
+
+        # Encrypt-then-MAC: verify HMAC-SHA256 over header || ciphertext before decrypting.
+        fp.seek(0)
+        mac = hmac.new(mac_key, digestmod=hashlib.sha256)
+        remaining = header_len + ciphertext_len
+        while remaining > 0:
+            chunk = fp.read(min(PCENC_STREAM_CHUNK, remaining))
+            if not chunk:
+                raise ValueError("Unexpected EOF while authenticating .pcenc envelope.")
+            mac.update(chunk)
+            remaining -= len(chunk)
+        expected_tag = fp.read(PCENC_HMAC_LEN)
+        if len(expected_tag) != PCENC_HMAC_LEN or not hmac.compare_digest(mac.digest(), expected_tag):
+            raise ValueError("PCENC HMAC-SHA256 verification failed: bundle is corrupted or tampered.")
+
+        tmp_dir = Path(tempfile.mkdtemp(prefix="pcd-decrypt-"))
+        os.chmod(tmp_dir, 0o700)
+        out_name = src.name[:-6] if src.name.lower().endswith(".pcenc") else f"{src.name}.zip"
+        if not out_name or out_name in (".", ".."):
+            out_name = "decrypted-bundle.zip"
+        tmp_out = tmp_dir / Path(out_name).name
+
+        try:
+            fp.seek(header_len)
+            proc = subprocess.Popen(
+                [
+                    openssl,
+                    "enc",
+                    "-d",
+                    "-aes-256-cbc",
+                    "-K",
+                    enc_key.hex(),
+                    "-iv",
+                    header["iv"].hex(),
+                    "-out",
+                    str(tmp_out),
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            assert proc.stdin is not None
+            left = ciphertext_len
+            try:
+                while left > 0:
+                    buf = fp.read(min(PCENC_STREAM_CHUNK, left))
+                    if not buf:
+                        raise ValueError("Unexpected EOF while decrypting .pcenc ciphertext.")
+                    proc.stdin.write(buf)
+                    left -= len(buf)
+            except BrokenPipeError:
+                pass
+            finally:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+            stderr_bytes = proc.stderr.read() if proc.stderr is not None else b""
+            rc = proc.wait()
+            if rc != 0 or not tmp_out.is_file():
+                detail = stderr_bytes.decode("utf-8", errors="replace").strip()
+                raise ValueError(f"AES-256-CBC decryption failed: {detail or f'exit {rc}'}")
+            os.chmod(tmp_out, 0o600)
+
+            if decrypt_out is not None:
+                dest = Path(decrypt_out).expanduser()
+                if dest.exists() and dest.is_dir():
+                    dest = dest / tmp_out.name
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "wb") as dst_fp, tmp_out.open("rb") as src_fp:
+                    shutil.copyfileobj(src_fp, dst_fp, length=PCENC_STREAM_CHUNK)
+                os.chmod(dest, 0o600)
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+                return dest, None, header
+
+            return tmp_out, tmp_dir, header
+        except Exception:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            raise
+
 
 class BundleReader:
-    """Unified read-only view across one or more diagnostic .zip parts or an extracted directory."""
+    """Unified read-only view across one or more diagnostic .zip/.pcenc parts or an extracted directory."""
 
-    def __init__(self, sources: list[Path]) -> None:
+    def __init__(
+        self,
+        sources: list[Path],
+        *,
+        private_key: Optional[Path] = None,
+        key_dir: Optional[Path] = None,
+        decrypt_out: Optional[Path] = None,
+    ) -> None:
         self.sources = [Path(s) for s in sources]
+        self._private_key = private_key
+        self._key_dir = key_dir
+        self._decrypt_out = decrypt_out
         self._zips: list[zipfile.ZipFile] = []
+        self._temp_dirs: list[Path] = []
+        self.decrypted_outputs: list[Path] = []
         self._index: dict[str, tuple[str, Any, str, int]] = {}
         self.bundle_root: str = ""
-        self._load()
+        try:
+            self._load()
+        except Exception:
+            self.close()
+            raise
 
     def _normalize_rel(self, raw_path: str) -> str:
         if raw_path.startswith("/") or "\\" in raw_path:
@@ -180,9 +468,25 @@ class BundleReader:
         return clean
 
     def _load(self) -> None:
+        pcenc_sources = [s for s in self.sources if s.exists() and is_pcenc_file(s)]
+        if self._decrypt_out is not None and len(pcenc_sources) > 1 and not Path(self._decrypt_out).is_dir():
+            raise ValueError("--decrypt-out must be an existing directory when decrypting multiple .pcenc files.")
+
         for src in self.sources:
             if not src.exists():
                 raise FileNotFoundError(f"Bundle path does not exist: {src}")
+            if is_pcenc_file(src):
+                dec_path, tmp_dir, _ = decrypt_pcenc_file(
+                    src,
+                    private_key=self._private_key,
+                    key_dir=self._key_dir,
+                    decrypt_out=self._decrypt_out,
+                )
+                if tmp_dir is not None:
+                    self._temp_dirs.append(tmp_dir)
+                else:
+                    self.decrypted_outputs.append(dec_path)
+                src = dec_path
             if src.is_dir():
                 if not self.bundle_root:
                     self.bundle_root = src.name
@@ -205,12 +509,15 @@ class BundleReader:
                         continue
                     self._index[rel] = ("zip", zf, info.filename, info.file_size)
             else:
-                raise ValueError(f"Unsupported bundle source (expected .zip or directory): {src}")
+                raise ValueError(f"Unsupported bundle source (expected .zip, .pcenc, or directory): {src}")
 
     def close(self) -> None:
         for zf in self._zips:
             zf.close()
         self._zips.clear()
+        for tmp_dir in self._temp_dirs:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        self._temp_dirs.clear()
 
     def __enter__(self) -> "BundleReader":
         return self
@@ -1890,12 +2197,30 @@ def grep_bundle(bundle: BundleReader, pattern_str: str, ignore_case: bool, max_m
 
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Inspect and triage PatchCraft, BridgePatcher, and OCLP diagnostic bundles (.zip or directory)."
+        description="Inspect and triage PatchCraft, BridgePatcher, and OCLP diagnostic bundles (.zip, .pcenc, or directory)."
     )
     parser.add_argument(
         "paths",
         nargs="+",
-        help="One or more patchcraft-diag-*.zip / bridgepatcher-diag-*.zip / oclp-diag-*.zip files or an extracted bundle directory.",
+        help="One or more diagnostic .zip / .pcenc files or an extracted bundle directory.",
+    )
+    parser.add_argument(
+        "--key-dir",
+        type=str,
+        default=None,
+        help="Directory containing <key_id>.pem private keys for .pcenc bundles (default: $PATCHCRAFT_LOG_KEY_DIR or ~/.config/patchcraft/log-keys).",
+    )
+    parser.add_argument(
+        "--private-key",
+        type=str,
+        default=None,
+        help="Explicit RSA PEM private key path for decrypting .pcenc bundles.",
+    )
+    parser.add_argument(
+        "--decrypt-out",
+        type=str,
+        default=None,
+        help="Save the decrypted .zip from a .pcenc bundle to PATH (mode 0600) instead of deleting it on exit.",
     )
     parser.add_argument("--json", action="store_true", help="Print triage summary as JSON.")
     parser.add_argument("--grep", type=str, default=None, help="Regex search across all text logs in the bundle.")
@@ -1921,7 +2246,22 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     args = parser.parse_args(argv)
 
-    with BundleReader([Path(p) for p in args.paths]) as bundle:
+    try:
+        reader = BundleReader(
+            [Path(p) for p in args.paths],
+            private_key=Path(args.private_key) if args.private_key else None,
+            key_dir=Path(args.key_dir) if args.key_dir else None,
+            decrypt_out=Path(args.decrypt_out) if args.decrypt_out else None,
+        )
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    with reader as bundle:
+        if bundle.decrypted_outputs:
+            stream = sys.stderr if args.json else sys.stdout
+            for dec_p in bundle.decrypted_outputs:
+                print(f"Decrypted bundle saved to: {dec_p}", file=stream)
         if args.extract:
             extracted = bundle.extract_merged(Path(args.extract))
             print(f"Extracted merged bundle to: {extracted}")

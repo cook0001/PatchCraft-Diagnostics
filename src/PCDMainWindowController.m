@@ -1,5 +1,7 @@
 #import "PCDMainWindowController.h"
 #import "PCDDiagnosticsRunner.h"
+#import "PCDSendLogsSheetController.h"
+#import "PCDUploadClient.h"
 
 @interface PCDMainWindowController () <NSWindowDelegate>
 @property (nonatomic, strong) PCDDiagnosticsRunner *runner;
@@ -7,6 +9,9 @@
 @property (nonatomic, copy) NSArray<PCDTargetVolume *> *targetVolumes;
 @property (nonatomic, copy) NSString *outputDirectory;
 @property (nonatomic, copy, nullable) NSString *lastOutputPath;
+@property (nonatomic, copy) NSArray<NSString *> *lastBundlePaths;
+@property (nonatomic, strong, nullable) PCDDeviceAuthSession *inMemoryUploadSession;
+@property (nonatomic, strong, nullable) PCDSendLogsSheetController *activeSendSheet;
 @property (nonatomic, assign, readwrite) BOOL isBusy;
 
 @property (nonatomic, strong) NSPopUpButton *stagePopup;
@@ -31,20 +36,21 @@
 @property (nonatomic, strong) NSButton *pullOCButton;
 @property (nonatomic, strong) NSPopUpButton *logsMenuButton;
 @property (nonatomic, strong) NSButton *revealButton;
+@property (nonatomic, strong) NSButton *sendLogsButton;
 @property (nonatomic, strong) NSButton *collectButton;
 @end
 
 @implementation PCDMainWindowController
 
 - (instancetype)init {
-    NSRect frame = NSMakeRect(0, 0, 700, 690);
+    NSRect frame = NSMakeRect(0, 0, 760, 690);
     NSWindowStyleMask mask = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
     NSWindow *window = [[NSWindow alloc] initWithContentRect:frame
                                                    styleMask:mask
                                                      backing:NSBackingStoreBuffered
                                                        defer:NO];
     window.title = @"PatchCraft Diagnostics";
-    window.minSize = NSMakeSize(620, 590);
+    window.minSize = NSMakeSize(700, 590);
     [window center];
 
     self = [super initWithWindow:window];
@@ -53,6 +59,7 @@
         _runner = [[PCDDiagnosticsRunner alloc] init];
         _attachedFiles = [NSMutableArray array];
         _targetVolumes = @[];
+        _lastBundlePaths = @[];
         _outputDirectory = [PCDDiagnosticsRunner defaultOutputDirectory];
         [self buildUI];
         [self refreshTargetVolumes];
@@ -69,13 +76,13 @@
 
 - (BOOL)windowShouldClose:(NSWindow *)sender {
     (void)sender;
-    if (!self.isBusy) {
+    if (!self.isBusy && !self.activeSendSheet.isWorking) {
         return YES;
     }
     NSAlert *alert = [[NSAlert alloc] init];
     alert.alertStyle = NSAlertStyleInformational;
-    alert.messageText = @"Diagnostics Collection In Progress";
-    alert.informativeText = @"Please wait for the current diagnostics task to finish before closing the window.";
+    alert.messageText = self.activeSendSheet.isWorking ? @"Private Upload In Progress" : @"Diagnostics Collection In Progress";
+    alert.informativeText = @"Please wait for the current task to finish (or cancel it) before closing the window.";
     [alert addButtonWithTitle:@"OK"];
     [alert runModal];
     return NO;
@@ -210,6 +217,9 @@
     self.revealButton.enabled = NO;
     self.revealButton.translatesAutoresizingMaskIntoConstraints = NO;
 
+    self.sendLogsButton = [NSButton buttonWithTitle:@"Send Logs..." target:self action:@selector(triggerSendPrivateLogs:)];
+    self.sendLogsButton.translatesAutoresizingMaskIntoConstraints = NO;
+
     self.collectButton = [NSButton buttonWithTitle:@"Collect Diagnostics" target:self action:@selector(triggerCollectDiagnostics:)];
     self.collectButton.keyEquivalent = @"\r";
     self.collectButton.translatesAutoresizingMaskIntoConstraints = NO;
@@ -223,7 +233,7 @@
         attachTitle, self.attachLabel, self.attachButton, self.clearAttachButton,
         self.adminCheckbox, self.skipUnifiedCheckbox, self.singleArchiveCheckbox, self.redactIdsCheckbox, privacyCaption,
         self.statusLabel, self.progressBar, scrollView,
-        self.pullOCButton, self.logsMenuButton, self.revealButton, self.collectButton,
+        self.pullOCButton, self.logsMenuButton, self.revealButton, self.sendLogsButton, self.collectButton,
     ];
     for (NSView *v in allViews) {
         [content addSubview:v];
@@ -328,8 +338,11 @@
         [self.collectButton.centerYAnchor constraintEqualToAnchor:self.pullOCButton.centerYAnchor],
         [self.collectButton.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-pad],
 
+        [self.sendLogsButton.centerYAnchor constraintEqualToAnchor:self.pullOCButton.centerYAnchor],
+        [self.sendLogsButton.trailingAnchor constraintEqualToAnchor:self.collectButton.leadingAnchor constant:-8],
+
         [self.revealButton.centerYAnchor constraintEqualToAnchor:self.pullOCButton.centerYAnchor],
-        [self.revealButton.trailingAnchor constraintEqualToAnchor:self.collectButton.leadingAnchor constant:-8],
+        [self.revealButton.trailingAnchor constraintEqualToAnchor:self.sendLogsButton.leadingAnchor constant:-8],
     ]];
 }
 
@@ -438,6 +451,7 @@
     self.redactIdsCheckbox.enabled = !busy;
     self.pullOCButton.enabled = !busy;
     self.logsMenuButton.enabled = !busy;
+    self.sendLogsButton.enabled = !busy;
     self.collectButton.enabled = !busy;
     self.revealButton.enabled = (!busy && self.lastOutputPath.length > 0);
 
@@ -570,13 +584,7 @@
     }
 }
 
-- (void)triggerCollectDiagnostics:(id)sender {
-    if (self.isBusy) {
-        return;
-    }
-    self.outputTextView.string = @"";
-    [self setBusy:YES status:@"Starting diagnostics collection..." completedOK:NO];
-
+- (PCDDiagnosticsOptions *)buildCurrentOptionsForSingleArchive:(BOOL)forceSingleArchive {
     PCDDiagnosticsOptions *opts = [[PCDDiagnosticsOptions alloc] init];
     opts.stage = self.stagePopup.titleOfSelectedItem ?: @"";
     opts.note = self.noteField.stringValue ?: @"";
@@ -591,8 +599,92 @@
     opts.attachments = [self.attachedFiles copy];
     opts.elevate = (self.adminCheckbox.state == NSControlStateValueOn);
     opts.skipUnifiedLog = (self.skipUnifiedCheckbox.state == NSControlStateValueOn);
-    opts.singleArchive = (self.singleArchiveCheckbox.state == NSControlStateValueOn);
+    opts.singleArchive = forceSingleArchive ? YES : (self.singleArchiveCheckbox.state == NSControlStateValueOn);
     opts.redactIdentifiers = (self.redactIdsCheckbox.state == NSControlStateValueOn);
+    return opts;
+}
+
+- (void)presentSendPrivateLogsSheetWithPrefilledTarget:(nullable PCDUploadTarget *)prefilledTarget {
+    if (self.isBusy || self.activeSendSheet != nil) {
+        return;
+    }
+    PCDDiagnosticsOptions *snapshot = [self buildCurrentOptionsForSingleArchive:NO];
+    PCDSendLogsSheetController *sheet = [[PCDSendLogsSheetController alloc] initWithBundlePaths:self.lastBundlePaths
+                                                                         currentOptionsSnapshot:snapshot
+                                                                                existingSession:self.inMemoryUploadSession
+                                                                                prefilledTarget:prefilledTarget];
+    __weak typeof(self) weakSelf = self;
+    sheet.onAuthSessionChanged = ^(PCDDeviceAuthSession *session) {
+        weakSelf.inMemoryUploadSession = session;
+    };
+    sheet.onOutputLogLine = ^(NSString *line) {
+        [weakSelf appendOutputLine:line];
+    };
+    sheet.collectSingleArchiveHandler = ^(void (^done)(PCDDiagnosticsResult *result)) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) {
+            return;
+        }
+        strongSelf.outputTextView.string = @"";
+        [strongSelf setBusy:YES status:@"Collecting single-archive bundle for private upload..." completedOK:NO];
+        PCDDiagnosticsOptions *opts = [strongSelf buildCurrentOptionsForSingleArchive:YES];
+        [strongSelf.runner runDiagnosticsWithOptions:opts
+                                              onLine:^(NSString *line) {
+            [weakSelf appendOutputLine:line];
+        }
+                                          completion:^(PCDDiagnosticsResult *result) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                __strong typeof(weakSelf) inner = weakSelf;
+                if (inner) {
+                    if (result.succeeded && result.bundlePaths.count > 0) {
+                        inner.lastBundlePaths = result.bundlePaths;
+                        inner.lastOutputPath = result.bundlePaths.firstObject;
+                        [inner setBusy:NO status:@"Collected single-archive bundle" completedOK:YES];
+                    } else {
+                        [inner setBusy:NO status:@"Diagnostics collection failed" completedOK:NO];
+                    }
+                }
+                done(result);
+            });
+        }];
+    };
+
+    self.activeSendSheet = sheet;
+    [sheet beginSheetModalForWindow:self.window completion:^{
+        weakSelf.activeSendSheet = nil;
+    }];
+}
+
+- (void)triggerSendPrivateLogs:(id)sender {
+    (void)sender;
+    [self presentSendPrivateLogsSheetWithPrefilledTarget:nil];
+}
+
+- (void)handleDeepLinkURL:(NSURL *)url {
+    NSError *err = nil;
+    PCDUploadTarget *target = [PCDUploadTarget parseDeepLinkURL:url error:&err];
+    [self.window makeKeyAndOrderFront:nil];
+    [NSApp activateIgnoringOtherApps:YES];
+    if (!target) {
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.alertStyle = NSAlertStyleWarning;
+        alert.messageText = @"Invalid PatchCraft Diagnostics Link";
+        alert.informativeText = err.localizedDescription ?: @"The opened patchcraft-diag:// URL could not be validated.";
+        [alert addButtonWithTitle:@"OK"];
+        [alert runModal];
+        return;
+    }
+    [self presentSendPrivateLogsSheetWithPrefilledTarget:target];
+}
+
+- (void)triggerCollectDiagnostics:(id)sender {
+    if (self.isBusy) {
+        return;
+    }
+    self.outputTextView.string = @"";
+    [self setBusy:YES status:@"Starting diagnostics collection..." completedOK:NO];
+
+    PCDDiagnosticsOptions *opts = [self buildCurrentOptionsForSingleArchive:NO];
 
     __weak typeof(self) weakSelf = self;
     [self.runner runDiagnosticsWithOptions:opts
@@ -606,6 +698,7 @@
                 return;
             }
             if (result.succeeded && result.bundlePaths.count > 0) {
+                strongSelf.lastBundlePaths = result.bundlePaths;
                 strongSelf.lastOutputPath = result.bundlePaths.firstObject;
                 [strongSelf setBusy:NO
                              status:[NSString stringWithFormat:@"Saved %lu archive(s)", (unsigned long)result.bundlePaths.count]
