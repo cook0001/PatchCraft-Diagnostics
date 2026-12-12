@@ -1,0 +1,48 @@
+name: Bug report
+description: Report a capture, UI, RecoveryOS collector, or private upload issue in PatchCraft Diagnostics
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected component
+      options:
+        - macOS GUI app (PatchCraft Diagnostics.app)
+        - Standalone collector (Collect-PatchCraft-Diagnostics.command)
+        - macOS Recovery Terminal capture
+        - Private encrypted log upload (logs.patchcraft.dev)
+        - OpenCore / EFI log pull
+        - Maintainer triage CLI (triage_bundle.py)
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Mac model identifier, macOS version, and app version
+      placeholder: "e.g. MacBookPro15,1, macOS 15.7 / Tahoe, v1.2.0"
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe what failed or was missing from the collected bundle and what you expected.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error output or notes
+      description: Redact serial numbers, MLB, ROM, and UUIDs before pasting public logs.
+      render: text

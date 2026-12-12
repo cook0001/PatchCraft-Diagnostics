@@ -23,7 +23,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
-      TARGET_REPOS: "patchcraft.dev,oclp.patchcraft.dev,t2oclp.patchcraft.dev"
+      TARGET_REPOS: "diagnostics.patchcraft.dev,patchcraft.dev,oclp.patchcraft.dev,t2oclp.patchcraft.dev"
     steps:
       - name: Check GitHub App credentials
         id: check
@@ -46,7 +46,7 @@ jobs:
           app-id: ${{ secrets.PATCHCRAFT_SYNC_APP_ID }}
           private-key: ${{ secrets.PATCHCRAFT_SYNC_APP_PRIVATE_KEY }}
           owner: cook0001
-          repositories: "patchcraft.dev,oclp.patchcraft.dev,t2oclp.patchcraft.dev"
+          repositories: "diagnostics.patchcraft.dev,patchcraft.dev,oclp.patchcraft.dev,t2oclp.patchcraft.dev"
 
       - name: Dispatch release payload
         if: steps.check.outputs.configured == 'true'

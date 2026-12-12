@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: PatchCraft Diagnostics Site
+    url: https://diagnostics.patchcraft.dev/
+    about: Downloads, RecoveryOS collector usage, and private encrypted log intake documentation.
+  - name: Private Encrypted Log Intake
+    url: https://logs.patchcraft.dev
+    about: Upload encrypted .pcenc diagnostic bundles privately using a needs-logs issue or maintainer upload code.

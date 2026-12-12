@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Collector, ObjC/Python Tests & Universal2 Build (macOS 15)
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Validate shell scripts
+        run: |
+          set -euo pipefail
+          zsh -n collector/Collect-PatchCraft-Diagnostics.command
+          bash -n scripts/build-app.sh
+
+      - name: Run ObjC and Python test suites
+        run: make test
+
+      - name: Build and verify Universal2 app bundle
+        run: |
+          set -euo pipefail
+          make app
+          APP="dist/PatchCraft Diagnostics.app"
+          ARCHS="$(lipo -archs "$APP/Contents/MacOS/PatchCraftDiagnostics")"
+          echo "Architectures: $ARCHS"
+          echo "$ARCHS" | grep -qw x86_64
+          echo "$ARCHS" | grep -qw arm64
+          codesign --verify --deep --strict "$APP"

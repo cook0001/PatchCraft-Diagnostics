@@ -1,0 +1,20 @@
+name: Feature request
+description: Propose a new diagnostic check, RecoveryOS flag, or triage capability
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Diagnostic gap or use case
+      description: Describe what troubleshooting data or workflow is currently missing.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the command, log source, redaction rule, or UI addition you want.
+    validations:
+      required: true
