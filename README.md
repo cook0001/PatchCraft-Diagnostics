@@ -57,7 +57,7 @@ zsh ./Collect-PatchCraft-Diagnostics.command --terminal --out /Volumes/<DriveNam
   - All-disk EFI scanning tagged with Internal vs External/USB bus and media metadata, plus T2 security snapshot (`SPiBridgeDataType`, Find My Mac & Activation Lock status, parsed `.panic`/`.ips` signatures) and APFS Volume Group-aware offline target volume reports.
   - Automatic zip splitting at 24 MB for easy upload.
 - **Maintainer Triage CLI (`tools/triage_bundle.py`)**:
-  - Summarizes `.zip` bundles (including split parts), `.pcenc` encrypted bundles, or directories without manual extraction, supports `--json`, `--grep`, `--usb-out`, `--check-redaction`, `--key-dir` (defaults to `$PATCHCRAFT_LOG_KEY_DIR` or `~/.config/patchcraft/log-keys`), `--private-key`, and `--decrypt-out`.
+  - Summarizes `.zip` bundles (including split parts), `.pcenc` encrypted bundles, or directories without manual extraction, supports `--json`, `--grep`, `--usb-out`, `--check-redaction`, `--check-safety` (flags Mach-O/ELF/PE binaries, installers, scripts, macros, and symlinks, with zip-bomb caps and non-executable `0644` safe `--extract`), `--clamscan`, `--key-dir` (defaults to `$PATCHCRAFT_LOG_KEY_DIR` or `~/.config/patchcraft/log-keys`), `--private-key`, and `--decrypt-out`.
 
 ## Private Log Upload Key Setup (Maintainers)
 

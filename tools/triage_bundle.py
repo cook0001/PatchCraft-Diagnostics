@@ -166,6 +166,106 @@ PCENC_IV_LEN = 16
 PCENC_STREAM_CHUNK = 65536
 DEFAULT_KEY_DIR = Path.home() / ".config" / "patchcraft" / "log-keys"
 
+MAX_ZIP_ENTRIES = 20000
+MAX_ZIP_ENTRY_BYTES = 256 * 1024 * 1024
+MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES = 1024 * 1024 * 1024
+ZIP_BOMB_RATIO_THRESHOLD = 1000
+ZIP_BOMB_RATIO_MIN_UNCOMPRESSED = 16 * 1024 * 1024
+
+DANGEROUS_EXTENSIONS = {
+    ".app",
+    ".applescript",
+    ".action",
+    ".bash",
+    ".bat",
+    ".bundle",
+    ".cjs",
+    ".cmd",
+    ".com",
+    ".command",
+    ".csh",
+    ".dll",
+    ".dmg",
+    ".docm",
+    ".dylib",
+    ".exe",
+    ".hta",
+    ".htm",
+    ".html",
+    ".inetloc",
+    ".iso",
+    ".jar",
+    ".js",
+    ".jse",
+    ".kext",
+    ".lnk",
+    ".mjs",
+    ".mpkg",
+    ".msi",
+    ".osascript",
+    ".pkg",
+    ".pl",
+    ".pptm",
+    ".ps1",
+    ".py",
+    ".rb",
+    ".scpt",
+    ".scptd",
+    ".scr",
+    ".sh",
+    ".so",
+    ".sparsebundle",
+    ".sparseimage",
+    ".svg",
+    ".terminal",
+    ".tool",
+    ".vbs",
+    ".webloc",
+    ".workflow",
+    ".xhtml",
+    ".xlsm",
+    ".zsh",
+}
+
+DANGEROUS_BUNDLE_DIR_SUFFIXES = (
+    ".app",
+    ".pkg",
+    ".mpkg",
+    ".kext",
+    ".scptd",
+    ".workflow",
+    ".action",
+    ".bundle",
+    ".sparsebundle",
+)
+
+MACHO_MAGICS = (
+    b"\xfe\xed\xfa\xce",
+    b"\xfe\xed\xfa\xcf",
+    b"\xce\xfa\xed\xfe",
+    b"\xcf\xfa\xed\xfe",
+    b"\xca\xfe\xba\xbe",
+    b"\xbe\xba\xfe\xca",
+)
+
+
+def run_clamscan(target_path: Path) -> None:
+    clamscan_bin = shutil.which("clamscan")
+    if not clamscan_bin:
+        raise RuntimeError("clamscan not found in PATH. Install ClamAV (e.g. brew install clamav) or omit --clamscan.")
+    res = subprocess.run(
+        [clamscan_bin, "--no-summary", str(target_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode == 1:
+        detail = (res.stdout + "\n" + res.stderr).strip()
+        raise ValueError(f"ClamAV flagged malware in {target_path.name}: {detail}")
+    if res.returncode != 0:
+        detail = (res.stdout + "\n" + res.stderr).strip()
+        raise RuntimeError(f"clamscan failed (exit {res.returncode}): {detail}")
+
 
 def _openssl_bin() -> str:
     if Path("/usr/bin/openssl").is_file():
@@ -433,14 +533,17 @@ class BundleReader:
         private_key: Optional[Path] = None,
         key_dir: Optional[Path] = None,
         decrypt_out: Optional[Path] = None,
+        clamscan: bool = False,
     ) -> None:
         self.sources = [Path(s) for s in sources]
         self._private_key = private_key
         self._key_dir = key_dir
         self._decrypt_out = decrypt_out
+        self._clamscan = clamscan
         self._zips: list[zipfile.ZipFile] = []
         self._temp_dirs: list[Path] = []
         self.decrypted_outputs: list[Path] = []
+        self.skipped_unsafe_entries: list[dict[str, str]] = []
         self._index: dict[str, tuple[str, Any, str, int]] = {}
         self.bundle_root: str = ""
         try:
@@ -487,10 +590,17 @@ class BundleReader:
                 else:
                     self.decrypted_outputs.append(dec_path)
                 src = dec_path
+            if self._clamscan:
+                run_clamscan(src)
             if src.is_dir():
                 if not self.bundle_root:
                     self.bundle_root = src.name
                 for file_path in sorted(src.rglob("*")):
+                    if file_path.is_symlink():
+                        self.skipped_unsafe_entries.append(
+                            {"rule": "symlink", "file": str(file_path.name), "detail": "Skipped symlink in bundle directory"}
+                        )
+                        continue
                     if not file_path.is_file():
                         continue
                     rel = file_path.relative_to(src).as_posix()
@@ -498,14 +608,46 @@ class BundleReader:
             elif zipfile.is_zipfile(src):
                 zf = zipfile.ZipFile(src, "r")
                 self._zips.append(zf)
-                for info in zf.infolist():
+                infos = zf.infolist()
+                if len(infos) > MAX_ZIP_ENTRIES:
+                    raise ValueError(f"Zip safety limit exceeded: {len(infos)} entries > max {MAX_ZIP_ENTRIES} ({src.name}).")
+                total_uncompressed = 0
+                for info in infos:
                     if info.is_dir():
                         continue
+                    if info.file_size > MAX_ZIP_ENTRY_BYTES:
+                        raise ValueError(
+                            f"Zip safety limit exceeded: member '{info.filename}' uncompressed size "
+                            f"{info.file_size} > max {MAX_ZIP_ENTRY_BYTES} bytes."
+                        )
+                    total_uncompressed += info.file_size
+                    if total_uncompressed > MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES:
+                        raise ValueError(
+                            f"Zip safety limit exceeded: total uncompressed size {total_uncompressed} > "
+                            f"max {MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES} bytes ({src.name})."
+                        )
+                    if (
+                        info.file_size >= ZIP_BOMB_RATIO_MIN_UNCOMPRESSED
+                        and info.compress_size > 0
+                        and (info.file_size / info.compress_size) > ZIP_BOMB_RATIO_THRESHOLD
+                    ):
+                        raise ValueError(
+                            f"Suspected zip bomb: member '{info.filename}' has extreme compression ratio "
+                            f"({info.file_size // info.compress_size}:1)."
+                        )
                     # Skip symlinks inside archives
                     if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                        self.skipped_unsafe_entries.append(
+                            {"rule": "symlink", "file": info.filename, "detail": "Skipped symlink inside zip archive"}
+                        )
                         continue
                     rel = self._normalize_rel(info.filename)
-                    if not rel or rel.startswith("__MACOSX/"):
+                    if not rel:
+                        self.skipped_unsafe_entries.append(
+                            {"rule": "unsafe_path", "file": info.filename, "detail": "Skipped absolute or path-traversal zip entry"}
+                        )
+                        continue
+                    if rel.startswith("__MACOSX/"):
                         continue
                     self._index[rel] = ("zip", zf, info.filename, info.file_size)
             else:
@@ -534,14 +676,31 @@ class BundleReader:
         entry = self._index.get(rel)
         return entry[3] if entry else 0
 
-    def read_bytes(self, rel: str) -> Optional[bytes]:
+    def read_bytes(self, rel: str, max_bytes: int = MAX_ZIP_ENTRY_BYTES) -> Optional[bytes]:
         entry = self._index.get(rel)
         if not entry:
             return None
         kind, handle, member, _ = entry
         if kind == "dir":
-            return handle.read_bytes()
-        return handle.read(member)
+            with handle.open("rb") as fp:
+                data = fp.read(max_bytes + 1)
+        else:
+            with handle.open(member, "r") as fp:
+                data = fp.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise ValueError(f"Safety limit exceeded while reading '{rel}' (> {max_bytes} bytes uncompressed).")
+        return data
+
+    def read_prefix(self, rel: str, num_bytes: int = 4096) -> bytes:
+        entry = self._index.get(rel)
+        if not entry:
+            return b""
+        kind, handle, member, _ = entry
+        if kind == "dir":
+            with handle.open("rb") as fp:
+                return fp.read(num_bytes)
+        with handle.open(member, "r") as fp:
+            return fp.read(num_bytes)
 
     def read_text(self, rel: str) -> str:
         raw = self.read_bytes(rel)
@@ -558,7 +717,16 @@ class BundleReader:
         except Exception:
             return None
 
-    def extract_merged(self, dest_dir: Path) -> Path:
+    def extract_merged(self, dest_dir: Path, *, allow_unsafe: bool = False) -> Path:
+        if not allow_unsafe:
+            findings = audit_safety(self)
+            blocking = [f for f in findings if f.get("rule") not in ("symlink", "unsafe_path")]
+            if blocking:
+                sample = "; ".join(f"[{f['rule']}] {f['file']}" for f in blocking[:5])
+                raise ValueError(
+                    f"Refusing to extract bundle containing {len(blocking)} flagged file(s): {sample}. "
+                    "Inspect with --check-safety or pass --allow-unsafe-extract to override."
+                )
         root_name = Path(self.bundle_root or "patchcraft-diag-extracted").name
         if root_name in ("", ".", ".."):
             root_name = "patchcraft-diag-extracted"
@@ -571,7 +739,10 @@ class BundleReader:
             target.parent.mkdir(parents=True, exist_ok=True)
             data = self.read_bytes(rel)
             if data is not None:
-                target.write_bytes(data)
+                fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+                with os.fdopen(fd, "wb") as fp:
+                    fp.write(data)
+                os.chmod(target, 0o644)
         return out_root
 
     def iter_text_files(self) -> Iterator[tuple[str, str]]:
@@ -579,6 +750,41 @@ class BundleReader:
             suffix = Path(rel).suffix
             if suffix in TEXT_EXTENSIONS or rel.endswith("inventory.txt"):
                 yield rel, self.read_text(rel)
+
+
+def audit_safety(bundle: BundleReader) -> list[dict[str, str]]:
+    """Inspect every member for unexpected executables, installers, scripts, and disguised binaries."""
+    findings: list[dict[str, str]] = list(bundle.skipped_unsafe_entries)
+    for rel in bundle.list_files():
+        parts = [p.lower() for p in rel.split("/")]
+        suffix = Path(rel).suffix.lower()
+
+        if any(p.endswith(DANGEROUS_BUNDLE_DIR_SUFFIXES) for p in parts[:-1]):
+            findings.append(
+                {"rule": "bundle_container", "file": rel, "detail": "File resides inside an executable/installer bundle path"}
+            )
+            continue
+
+        if suffix in DANGEROUS_EXTENSIONS:
+            findings.append(
+                {"rule": "dangerous_extension", "file": rel, "detail": f"Disallowed executable/script/active extension '{suffix}'"}
+            )
+            continue
+
+        prefix = bundle.read_prefix(rel, 4096)
+        if not prefix:
+            continue
+        if len(prefix) >= 4 and prefix[:4] in MACHO_MAGICS:
+            findings.append({"rule": "macho_binary", "file": rel, "detail": "Detected Mach-O or Java class binary magic bytes"})
+        elif prefix.startswith(b"\x7fELF"):
+            findings.append({"rule": "elf_binary", "file": rel, "detail": "Detected ELF executable binary magic bytes"})
+        elif prefix.startswith(b"MZ") and b"PE\x00\x00" in prefix:
+            findings.append({"rule": "pe_binary", "file": rel, "detail": "Detected Windows PE/MZ executable magic bytes"})
+        elif prefix.startswith(b"xar!"):
+            findings.append({"rule": "xar_installer", "file": rel, "detail": "Detected XAR/macOS .pkg installer archive magic bytes"})
+        elif prefix.startswith((b"#!/", b"#! /")) and suffix not in TEXT_EXTENSIONS:
+            findings.append({"rule": "shebang_script", "file": rel, "detail": "Detected executable shebang header on non-log file"})
+    return findings
 
 
 def _format_pci_id_le(raw: Any) -> str:
@@ -1895,10 +2101,12 @@ def build_triage_report(bundle: BundleReader) -> dict[str, Any]:
     t2_arv = _analyze_t2_arv(bundle, model, manifest, efis, t2_arv_raw, signals, all_diag_reports, nvram_panic_info)
     t2_research = _parse_t2_research_summary(bundle)
     installer_stage = _parse_installer_stage(bundle)
+    safety_warnings = audit_safety(bundle)
 
     return {
         "bundle_root": bundle.bundle_root,
         "file_count": len(bundle.list_files()),
+        "safety_warnings": safety_warnings,
         "manifest": manifest,
         "hardware": {
             "cpu": cpu_line,
@@ -1933,6 +2141,12 @@ def render_text_report(report: dict[str, Any]) -> str:
     hw = report.get("hardware", {})
 
     lines: list[str] = []
+    safety_warnings = report.get("safety_warnings", [])
+    if safety_warnings:
+        lines.append(f"SECURITY WARNING: Bundle contains {len(safety_warnings)} flagged entry/entries:")
+        for sw in safety_warnings[:15]:
+            lines.append(f"  ! [{sw['rule']}] {sw['file']}: {sw['detail']}")
+        lines.append("")
     lines.append(f"Bundle: {report['bundle_root']} ({report['file_count']} files)")
     if manifest.get("captured_utc"):
         lines.append(
@@ -2226,7 +2440,22 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--grep", type=str, default=None, help="Regex search across all text logs in the bundle.")
     parser.add_argument("-i", "--ignore-case", action="store_true", help="Case-insensitive --grep search.")
     parser.add_argument("--max-matches", type=int, default=100, help="Maximum lines returned by --grep (default: 100).")
-    parser.add_argument("--extract", type=str, default=None, help="Extract and merge bundle part(s) into directory.")
+    parser.add_argument("--extract", type=str, default=None, help="Extract and merge bundle part(s) into directory (non-executable 0644; blocks flagged files).")
+    parser.add_argument(
+        "--allow-unsafe-extract",
+        action="store_true",
+        help="With --extract, allow extracting members flagged by the safety audit.",
+    )
+    parser.add_argument(
+        "--check-safety",
+        action="store_true",
+        help="Audit bundle for unexpected executables, installers, scripts, and disguised binaries (exits non-zero if found).",
+    )
+    parser.add_argument(
+        "--clamscan",
+        action="store_true",
+        help="Run local clamscan on the decrypted/source bundle before inspecting or extracting.",
+    )
     parser.add_argument(
         "--usb-out",
         type=str,
@@ -2252,6 +2481,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             private_key=Path(args.private_key) if args.private_key else None,
             key_dir=Path(args.key_dir) if args.key_dir else None,
             decrypt_out=Path(args.decrypt_out) if args.decrypt_out else None,
+            clamscan=args.clamscan,
         )
     except (FileNotFoundError, ValueError, RuntimeError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -2262,8 +2492,24 @@ def main(argv: Optional[list[str]] = None) -> int:
             stream = sys.stderr if args.json else sys.stdout
             for dec_p in bundle.decrypted_outputs:
                 print(f"Decrypted bundle saved to: {dec_p}", file=stream)
+        if args.check_safety:
+            findings = audit_safety(bundle)
+            if args.json:
+                print(json.dumps({"clean": len(findings) == 0, "findings": findings}, indent=2))
+            elif findings:
+                print(f"Safety audit flagged {len(findings)} suspicious entry/entries:", file=sys.stderr)
+                for f in findings:
+                    print(f"  - [{f['rule']}] {f['file']}: {f['detail']}", file=sys.stderr)
+            else:
+                print("Safety audit passed: no executables, installers, or suspicious binaries detected.")
+            return 1 if findings else 0
+
         if args.extract:
-            extracted = bundle.extract_merged(Path(args.extract))
+            try:
+                extracted = bundle.extract_merged(Path(args.extract), allow_unsafe=args.allow_unsafe_extract)
+            except ValueError as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return 2
             print(f"Extracted merged bundle to: {extracted}")
 
         if args.check_redaction:

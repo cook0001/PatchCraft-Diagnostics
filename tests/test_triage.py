@@ -544,6 +544,76 @@ class PrivateUploadAndCryptoTests(unittest.TestCase):
             msg=f"Expected RSA-3072 or RSA-4096 public key, got:\n{check_pub.stdout[:300]}",
         )
 
+    def test_triage_safety_audit_blocks_executables_disguised_macho_and_zip_bombs(self) -> None:
+        # 1. Clean bundle passes --check-safety and extracts with 0644 non-executable mode
+        clean_zip = self.tmp / "clean.zip"
+        _make_fixture_bundle_zip(clean_zip, payload_bytes=4096, redacted=True)
+        res_clean = subprocess.run(
+            [sys.executable, str(TRIAGE), str(clean_zip), "--check-safety", "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_clean.returncode, 0, msg=res_clean.stderr)
+        self.assertTrue(json.loads(res_clean.stdout)["clean"])
+
+        ext_dir = self.tmp / "ext_clean"
+        res_ext = subprocess.run(
+            [sys.executable, str(TRIAGE), str(clean_zip), "--extract", str(ext_dir)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_ext.returncode, 0, msg=res_ext.stderr)
+        extracted_sample = next(ext_dir.rglob("sample.log"))
+        self.assertEqual(extracted_sample.stat().st_mode & 0o777, 0o644)
+
+        # 2. Bundle with disguised Mach-O (named .txt), .command script, and .app payload is flagged & blocks --extract
+        mal_zip = self.tmp / "malicious.zip"
+        with zipfile.ZipFile(mal_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("patchcraft-diag-Bad-1/manifest.json", json.dumps({"redaction": {"identifiers_redacted": True}}))
+            zf.writestr("patchcraft-diag-Bad-1/logs/disguised.txt", b"\xcf\xfa\xed\xfe\x07\x00\x00\x01payload")
+            zf.writestr("patchcraft-diag-Bad-1/screenshots/runme.command", b"#!/bin/sh\necho bad\n")
+            zf.writestr("patchcraft-diag-Bad-1/evil.app/Contents/Info.plist", b"<plist/>")
+
+        res_mal = subprocess.run(
+            [sys.executable, str(TRIAGE), str(mal_zip), "--check-safety", "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_mal.returncode, 1)
+        payload = json.loads(res_mal.stdout)
+        self.assertFalse(payload["clean"])
+        rules = {f["rule"] for f in payload["findings"]}
+        self.assertIn("macho_binary", rules)
+        self.assertIn("dangerous_extension", rules)
+        self.assertIn("bundle_container", rules)
+
+        blocked_ext = self.tmp / "ext_blocked"
+        res_block = subprocess.run(
+            [sys.executable, str(TRIAGE), str(mal_zip), "--extract", str(blocked_ext)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_block.returncode, 2)
+        self.assertIn("Refusing to extract", res_block.stderr)
+        self.assertFalse(blocked_ext.exists())
+
+        # 3. High-ratio zip bomb (>1000:1 on >=16 MiB) is rejected at open time before reading
+        bomb_zip = self.tmp / "bomb.zip"
+        with zipfile.ZipFile(bomb_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+            zf.writestr("patchcraft-diag-Bomb-1/logs/zeroes.log", b"\x00" * (20 * 1024 * 1024))
+        res_bomb = subprocess.run(
+            [sys.executable, str(TRIAGE), str(bomb_zip), "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_bomb.returncode, 2)
+        self.assertIn("zip bomb", res_bomb.stderr.lower())
+
     def test_zsh_cli_upload_device_flow_code_key_rotation_and_tamper_rejection(self) -> None:
         fixture_zip = self.tmp / "cli-fixture.zip"
         _make_fixture_bundle_zip(fixture_zip, payload_bytes=150000, redacted=True)
