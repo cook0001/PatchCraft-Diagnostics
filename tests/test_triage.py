@@ -2,6 +2,7 @@ import hashlib
 import http.server
 import json
 import os
+import plistlib
 import shutil
 import socketserver
 import struct
@@ -1204,6 +1205,182 @@ package_archives
         cli_rep = json.loads(res_cli_json.stdout)
         self.assertFalse(cli_rep["offline_target"]["diagnostics_store"]["present"])
         self.assertIn("--no-unified-log", cli_rep["manifest"]["panic_install"]["offline_diagnostics_status"])
+
+    def test_triage_recent_t2_failure_signatures_and_efi_hygiene(self) -> None:
+        # 1. Synthetic dropped-T2 Tahoe bundle hitting down-level Safari Cryptex panic,
+        #    IOKitWaitQuiet userspace stall, mid-install NVRAM clear, Wi-Fi staging/error,
+        #    and EFI hygiene issues.
+        bad_dir = self.tmp / "t2_recent_bad"
+        (bad_dir / "efi" / "disk0s1").mkdir(parents=True)
+        (bad_dir / "system").mkdir(parents=True)
+        (bad_dir / "installer" / "install_data_files").mkdir(parents=True)
+
+        (bad_dir / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "collector_version": "1.3.0",
+                    "environment": {"is_recovery": False},
+                    "host": {
+                        "real_model": "MacBookAir8,2",
+                        "reported_model": "MacBookAir8,2",
+                        "macos_version": "26.7.3",
+                        "xnu_release": "25.6.0",
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        (bad_dir / "system" / "t2_arv_status.txt").write_text(
+            "=== T2 Secure Boot & HardwareModel NVRAM (94B73556-2197-4702-82A8-3E1337DAFBFB) ===\n"
+            "HardwareModel:         j140aap\n"
+            "AppleSecureBootPolicy: 0 (%00)\n"
+            "=== IODeviceTree:/efi/platform (Coprocessor & DataHub) ===\n"
+            "apple-coprocessor-version: <00000200>\n"
+            "=== Preboot Down-Level Cryptexes ===\n"
+            "--- Down-Level Preboot: AAAA-BBBB ---\n"
+            "-rw-r--r-- 1 root wheel 1234 app.dmg\n"
+            "=== T2 Local Wi-Fi Firmware Staging ===\n"
+            "(not staged: /usr/local/share/firmware/wifi missing)\n",
+            encoding="utf-8",
+        )
+        (bad_dir / "system" / "t2_boot_signals.txt").write_text(
+            "AppleImage4: BORD: enforcing[manifest -- chip]: 0x3e -- 0xc: 1\n"
+            "libignition: 1: graft: down-level safari: graftdmg: 80\n"
+            "bluetoothd: IOKitWaitQuiet(240s) timed out\n"
+            "IOImageLoader: hash verification failed for C-4355__s-C1/hawaii.trx\n",
+            encoding="utf-8",
+        )
+        (bad_dir / "installer" / "install_data_files" / "ia.log").write_text(
+            "OSInstaller: NVRAM has been cleared / failed to save. Falling back to using boot-uuid\n",
+            encoding="utf-8",
+        )
+        long_args = " ".join(["-v", "igfxonln=1", "-igfxvesa", "-no_compat_check"] + [f"pad{i}=1" for i in range(40)])
+        cfg_bad = {
+            "Booter": {"Patch": [{"Comment": "Redirect T2 ARV root-hash manifest to x86legacyap", "Enabled": True}]},
+            "Kernel": {
+                "Add": [
+                    {"BundlePath": "Lilu.kext", "Enabled": True},
+                    {"BundlePath": "T2TahoeFixup.kext", "Enabled": True, "MinKernel": "25.0.0"},
+                    {"BundlePath": "WhateverGreen.kext", "Enabled": True},
+                    {"BundlePath": "AMFIPass.kext", "Enabled": True},
+                ],
+                "Quirks": {"DisableIoMapper": True, "DisableIoMapperMapping": False},
+            },
+            "Misc": {"Security": {"SecureBootModel": "Default"}},
+            "PlatformInfo": {"UpdateSMBIOS": False, "Generic": {"SystemProductName": "MacBookAir8,2"}},
+            "NVRAM": {
+                "Add": {
+                    "7C436110-AB2A-4BBB-A880-FE41995C9F82": {"boot-args": long_args},
+                    "4D1FDA02-38C7-4A6A-9CC6-4BCCA8B30102": {"BridgePatcher-Model": "MacBookAir8,2"},
+                }
+            },
+        }
+        (bad_dir / "efi" / "disk0s1" / "config.plist").write_bytes(plistlib.dumps(cfg_bad))
+        (bad_dir / "efi" / "disk0s1" / "inventory.txt").write_text("T2TahoeFixup.kext | 1.1.8\n", encoding="utf-8")
+
+        res_bad = subprocess.run(
+            [sys.executable, str(TRIAGE), str(bad_dir), "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_bad.returncode, 0, msg=res_bad.stderr)
+        rep_bad = json.loads(res_bad.stdout)
+        codes_bad = {w["code"] for w in rep_bad["t2_arv"]["warnings"]}
+        expected_codes = {
+            "downlevel_safari_cryptex_panic",
+            "t2tahoefixup_downlevel_cryptex_risk",
+            "userspace_iokit_wait_stall",
+            "mid_install_nvram_cleared",
+            "t2_efi_boot_args_over_255",
+            "t2_efi_nonzero_secure_boot_model",
+            "t2_efi_iomapper_enabled",
+            "t2_efi_amfipass_unneeded",
+            "t2_efi_workaround_leftover",
+            "t2_wifi_firmware_missing",
+            "t2_wifi_hashstore_error",
+        }
+        self.assertTrue(expected_codes.issubset(codes_bad), f"Missing codes: {expected_codes - codes_bad} (got {codes_bad})")
+
+        # 2. Clean modern dropped-T2 Tahoe EFI (T2TahoeFixup 1.1.9, no WEG/AMFIPass, short args,
+        #    staged C-4355__s-C1) produces zero warnings; native-SMBIOS WEG without -igfxvesa warns.
+        clean_dir = self.tmp / "t2_recent_clean"
+        (clean_dir / "efi" / "disk0s1").mkdir(parents=True)
+        (clean_dir / "system").mkdir(parents=True)
+        (clean_dir / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "collector_version": "1.3.0",
+                    "environment": {"is_recovery": False},
+                    "host": {
+                        "real_model": "MacBookAir8,2",
+                        "reported_model": "MacBookAir8,2",
+                        "macos_version": "26.7.3",
+                        "xnu_release": "25.6.0",
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        (clean_dir / "system" / "t2_arv_status.txt").write_text(
+            "=== T2 Secure Boot & HardwareModel NVRAM (94B73556-2197-4702-82A8-3E1337DAFBFB) ===\n"
+            "HardwareModel:         j140aap\n"
+            "AppleSecureBootPolicy: 0 (%00)\n"
+            "=== IODeviceTree:/efi/platform (Coprocessor & DataHub) ===\n"
+            "apple-coprocessor-version: <00000200>\n"
+            "=== Preboot Down-Level Cryptexes ===\n"
+            "--- Down-Level Preboot: AAAA-BBBB ---\n"
+            "-rw-r--r-- 1 root wheel 1234 app.dmg\n"
+            "=== T2 Local Wi-Fi Firmware Staging ===\n"
+            "C-4355__s-C1: 35 file(s)\n"
+            "  120 0 0xffffff8000100000 org.t2tahoefixup.T2WLANHashstore (1.1.9)\n",
+            encoding="utf-8",
+        )
+        cfg_clean = {
+            "Booter": {"Patch": [{"Comment": "Redirect T2 ARV root-hash manifest to x86legacyap", "Enabled": True}]},
+            "Kernel": {
+                "Add": [
+                    {"BundlePath": "Lilu.kext", "Enabled": True},
+                    {"BundlePath": "T2TahoeFixup.kext", "Enabled": True, "MinKernel": "25.0.0"},
+                    {"BundlePath": "T2WLANHashstore.kext", "Enabled": True, "MinKernel": "25.0.0"},
+                ],
+                "Quirks": {"DisableIoMapper": False, "DisableIoMapperMapping": False},
+            },
+            "Misc": {"Security": {"SecureBootModel": "Disabled"}},
+            "PlatformInfo": {"UpdateSMBIOS": False, "Generic": {"SystemProductName": "MacBookAir8,2"}},
+            "NVRAM": {
+                "Add": {
+                    "7C436110-AB2A-4BBB-A880-FE41995C9F82": {"boot-args": "keepsyms=1 debug=0x104 -v -no_compat_check"},
+                    "4D1FDA02-38C7-4A6A-9CC6-4BCCA8B30102": {"BridgePatcher-Model": "MacBookAir8,2"},
+                }
+            },
+        }
+        (clean_dir / "efi" / "disk0s1" / "config.plist").write_bytes(plistlib.dumps(cfg_clean))
+        (clean_dir / "efi" / "disk0s1" / "inventory.txt").write_text("T2TahoeFixup.kext | 1.1.9\n", encoding="utf-8")
+
+        res_clean = subprocess.run(
+            [sys.executable, str(TRIAGE), str(clean_dir), "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_clean.returncode, 0, msg=res_clean.stderr)
+        rep_clean = json.loads(res_clean.stdout)
+        self.assertEqual(rep_clean["t2_arv"]["warnings"], [])
+        self.assertEqual(rep_clean["t2_arv"]["wifi_firmware_chips"], {"C-4355__s-C1": 35})
+
+        # Enabling WhateverGreen without -igfxvesa on native SMBIOS triggers t2_efi_whatevergreen_native_smbios
+        cfg_clean["Kernel"]["Add"].append({"BundlePath": "WhateverGreen.kext", "Enabled": True})
+        (clean_dir / "efi" / "disk0s1" / "config.plist").write_bytes(plistlib.dumps(cfg_clean))
+        res_weg = subprocess.run(
+            [sys.executable, str(TRIAGE), str(clean_dir), "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_weg.returncode, 0, msg=res_weg.stderr)
+        codes_weg = {w["code"] for w in json.loads(res_weg.stdout)["t2_arv"]["warnings"]}
+        self.assertIn("t2_efi_whatevergreen_native_smbios", codes_weg)
 
 
 if __name__ == "__main__":
