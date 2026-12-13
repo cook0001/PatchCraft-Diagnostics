@@ -726,5 +726,485 @@ class PrivateUploadAndCryptoTests(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0, msg=f"Tamper test '{label}' unexpectedly succeeded")
 
 
+class ZipLimitsChunkingAndOfflineDiagnosticsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="pcd-limits-diag-test-"))
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _make_mock_diagnostics_store(self, diag_dir: Path, *, persist_sizes: list[int], special_sizes: list[int]) -> None:
+        (diag_dir / "Persist").mkdir(parents=True, exist_ok=True)
+        (diag_dir / "Special").mkdir(parents=True, exist_ok=True)
+        (diag_dir / "HighVolume").mkdir(parents=True, exist_ok=True)
+        (diag_dir / "Signpost").mkdir(parents=True, exist_ok=True)
+        (diag_dir / "timesync").mkdir(parents=True, exist_ok=True)
+
+        version_plist = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+            '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+            '<plist version="1.0"><dict>'
+            '<key>Identifier</key><string>6C169851-2F0C-49EF-8699-5E34EC3293A6</string>'
+            '<key>Version</key><integer>7</integer>'
+            '</dict></plist>\n'
+        )
+        (diag_dir / "version.plist").write_text(version_plist, encoding="utf-8")
+
+        ts_path = diag_dir / "timesync" / "0000000000000002.timesync"
+        ts_path.write_bytes(b"\xb0\xbb\x30\x00" + b"\x00" * 512)
+
+        # Write oldest -> newest with strictly increasing mtimes so (N.om) order is deterministic
+        base_mtime = 1700000000
+        for idx, sz in enumerate(persist_sizes, 1):
+            p = diag_dir / "Persist" / f"000000000000000{idx}.tracev3"
+            payload = b"\x00\x10\x00\x00\x11\x00\x00\x00" + os.urandom(max(0, sz - 8))
+            p.write_bytes(payload[:sz])
+            os.utime(p, (base_mtime + idx * 10, base_mtime + idx * 10))
+
+        for idx, sz in enumerate(special_sizes, 1):
+            p = diag_dir / "Special" / f"000000000000010{idx}.tracev3"
+            payload = b"\x00\x10\x00\x00\x11\x00\x00\x00" + os.urandom(max(0, sz - 8))
+            p.write_bytes(payload[:sz])
+            os.utime(p, (base_mtime + idx * 10, base_mtime + idx * 10))
+
+        (diag_dir / "Signpost" / "0000000000000001.tracev3").write_bytes(b"\x00\x10\x00\x00" + b"S" * 4096)
+        os.symlink("/etc/hosts", diag_dir / "Persist" / "0000000000000099.tracev3")
+
+        uuid_dir = diag_dir.parent / "uuidtext" / "00"
+        uuid_dir.mkdir(parents=True, exist_ok=True)
+        (uuid_dir / "deadbeef").write_bytes(b"UUIDTEXT_SHOULD_NOT_BE_COPIED")
+
+    def test_triage_zip_limits_offline_diagnostics_and_chunked_unified_logs(self) -> None:
+        tools_dir = str(REPO_ROOT / "tools")
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        import triage_bundle  # type: ignore
+
+        self.assertEqual(triage_bundle.MAX_ZIP_ENTRY_BYTES, 512 * 1024 * 1024)
+        self.assertEqual(triage_bundle.MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES, 2 * 1024 * 1024 * 1024)
+
+        # Verify single-entry limit and cumulative multi-part total limit are enforced
+        z1 = self.tmp / "part1.zip"
+        z2 = self.tmp / "part2.zip"
+        with zipfile.ZipFile(z1, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr("patchcraft-diag-Lim-1/logs/a.log", b"A" * 1000)
+        with zipfile.ZipFile(z2, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr("patchcraft-diag-Lim-1/logs/b.log", b"B" * 1000)
+
+        orig_entry = triage_bundle.MAX_ZIP_ENTRY_BYTES
+        orig_total = triage_bundle.MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES
+        try:
+            triage_bundle.MAX_ZIP_ENTRY_BYTES = 512
+            with self.assertRaises(ValueError) as ctx_entry:
+                triage_bundle.BundleReader([z1])
+            self.assertIn("Zip safety limit exceeded", str(ctx_entry.exception))
+
+            triage_bundle.MAX_ZIP_ENTRY_BYTES = 1200
+            triage_bundle.MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES = 1500
+            with self.assertRaises(ValueError) as ctx_total:
+                triage_bundle.BundleReader([z1, z2])
+            self.assertIn("total uncompressed size", str(ctx_total.exception))
+        finally:
+            triage_bundle.MAX_ZIP_ENTRY_BYTES = orig_entry
+            triage_bundle.MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES = orig_total
+
+        # Build a clean bundle with chunked unified_boot_full_part001..002.log and offline_target/diagnostics/
+        bundle_zip = self.tmp / "chunked-offline.zip"
+        root = "patchcraft-diag-MacBookPro15,4-20261213-120000"
+        manifest = {
+            "host": {"real_model": "MacBookPro15,4", "macos_version": "15.6", "macos_build": "24G84"},
+            "redaction": {"enabled": True, "identifiers_redacted": False},
+        }
+        version_plist = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+            '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+            '<plist version="1.0"><dict>'
+            '<key>Identifier</key><string>6C169851-2F0C-49EF-8699-5E34EC3293A6</string>'
+            '<key>Version</key><integer>7</integer>'
+            '</dict></plist>\n'
+        )
+        with zipfile.ZipFile(bundle_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr(f"{root}/manifest.json", json.dumps(manifest))
+            zf.writestr(f"{root}/logs/unified_full/unified_boot_full_part001.log", "2026-12-13 01:00:00 MARKER_PART_ONE\n")
+            zf.writestr(f"{root}/logs/unified_full/unified_boot_full_part002.log", "2026-12-13 02:00:00 MARKER_PART_TWO\n")
+            zf.writestr(f"{root}/offline_target/target_info.txt", "Target System Root: /Volumes/Tahoe\n")
+            zf.writestr(f"{root}/offline_target/diagnostics/version.plist", version_plist)
+            zf.writestr(f"{root}/offline_target/diagnostics/timesync/0000000000000002.timesync", b"\xb0\xbb\x30\x00" + b"\x00" * 64)
+            zf.writestr(f"{root}/offline_target/diagnostics/Persist/0000000000000001.tracev3", b"\x00\x10\x00\x00" + b"\x11" * 128)
+            zf.writestr(f"{root}/offline_target/diagnostics/Special/0000000000000002.tracev3", b"\x00\x10\x00\x00" + b"\x22" * 128)
+
+        res_safe = subprocess.run(
+            [sys.executable, str(TRIAGE), str(bundle_zip), "--check-safety", "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_safe.returncode, 0, msg=res_safe.stderr)
+        self.assertTrue(json.loads(res_safe.stdout)["clean"])
+
+        res_red = subprocess.run(
+            [sys.executable, str(TRIAGE), str(bundle_zip), "--check-redaction"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_red.returncode, 0, msg=res_red.stderr)
+
+        res_grep = subprocess.run(
+            [sys.executable, str(TRIAGE), str(bundle_zip), "--grep", "MARKER_PART_"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_grep.returncode, 0, msg=res_grep.stderr)
+        grep_lines = res_grep.stdout.strip().splitlines()
+        self.assertEqual(len(grep_lines), 2)
+        self.assertIn("unified_boot_full_part001.log", grep_lines[0])
+        self.assertIn("unified_boot_full_part002.log", grep_lines[1])
+
+        res_json = subprocess.run(
+            [sys.executable, str(TRIAGE), str(bundle_zip), "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_json.returncode, 0, msg=res_json.stderr)
+        rep = json.loads(res_json.stdout)
+        ds = rep["offline_target"]["diagnostics_store"]
+        self.assertTrue(ds["present"])
+        self.assertTrue(ds["has_version_plist"])
+        self.assertEqual(ds["tracev3_count"], 2)
+        self.assertEqual(ds["timesync_count"], 1)
+
+        res_txt = subprocess.run(
+            [sys.executable, str(TRIAGE), str(bundle_zip)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_txt.returncode, 0, msg=res_txt.stderr)
+        self.assertIn("diagnostics_store=2 tracev3", res_txt.stdout)
+
+        ext_dir = self.tmp / "extracted"
+        res_ext = subprocess.run(
+            [sys.executable, str(TRIAGE), str(bundle_zip), "--extract", str(ext_dir)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_ext.returncode, 0, msg=res_ext.stderr)
+        ext_trace = ext_dir / root / "offline_target" / "diagnostics" / "Persist" / "0000000000000001.tracev3"
+        self.assertTrue(ext_trace.is_file())
+        self.assertEqual(ext_trace.stat().st_mode & 0o777, 0o644)
+
+        # Disguised Mach-O or shebang script inside offline_target/diagnostics/ must still be caught
+        bad_diag_zip = self.tmp / "bad-diag.zip"
+        with zipfile.ZipFile(bad_diag_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr(f"{root}/manifest.json", json.dumps(manifest))
+            zf.writestr(f"{root}/offline_target/diagnostics/Persist/evil.tracev3", b"\xcf\xfa\xed\xfe\x07\x00\x00\x01")
+            zf.writestr(f"{root}/offline_target/diagnostics/Special/script.tracev3", b"#!/bin/sh\necho bad\n")
+        res_bad = subprocess.run(
+            [sys.executable, str(TRIAGE), str(bad_diag_zip), "--check-safety", "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_bad.returncode, 1)
+        bad_rules = {f["rule"] for f in json.loads(res_bad.stdout)["findings"]}
+        self.assertIn("macho_binary", bad_rules)
+        self.assertIn("shebang_script", bad_rules)
+
+    def test_collector_helpers_chunking_split_packaging_and_bounded_offline_store(self) -> None:
+        # Load collector function definitions without invoking main "$@"
+        src_lines = COLLECTOR.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(src_lines[-1].strip(), 'main "$@"')
+        lib_script = self.tmp / "collector_lib.zsh"
+        lib_script.write_text("\n".join(src_lines[:-1]) + "\n", encoding="utf-8")
+
+        # 1. Bounded offline diagnostics store copy respects byte budget, prefers newest, skips symlinks/Signpost/uuidtext
+        src_diag = self.tmp / "fake_target" / "private" / "var" / "db" / "diagnostics"
+        self._make_mock_diagnostics_store(
+            src_diag,
+            persist_sizes=[40000, 40000, 40000],  # 1=oldest, 3=newest
+            special_sizes=[15000, 15000],  # 1=oldest, 2=newest
+        )
+        dst_diag = self.tmp / "copied_diag"
+        # Cap at 100000 bytes: Special limit = 25000 -> picks newest Special (15000); Persist gets remaining -> picks 2 newest (80000)
+        run_copy = subprocess.run(
+            [
+                "/bin/zsh",
+                "-c",
+                f'source "{lib_script}" && copy_offline_diagnostics_store "{src_diag}" "{dst_diag}" 100000',
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(run_copy.returncode, 0, msg=run_copy.stdout + "\n" + run_copy.stderr)
+        self.assertTrue((dst_diag / "version.plist").is_file())
+        self.assertTrue((dst_diag / "timesync" / "0000000000000002.timesync").is_file())
+        self.assertEqual(
+            sorted(p.name for p in (dst_diag / "Special").glob("*.tracev3")),
+            ["0000000000000102.tracev3"],
+        )
+        self.assertEqual(
+            sorted(p.name for p in (dst_diag / "Persist").glob("*.tracev3")),
+            ["0000000000000002.tracev3", "0000000000000003.tracev3"],
+        )
+        self.assertFalse((dst_diag / "Persist" / "0000000000000099.tracev3").exists())
+        self.assertFalse((dst_diag / "Signpost").exists())
+        self.assertFalse((dst_diag / "uuidtext").exists())
+        total_copied = sum(p.stat().st_size for p in dst_diag.rglob("*") if p.is_file())
+        self.assertLessEqual(total_copied, 100000)
+
+        # 2. chunk_unified_full_log + package_archives (both SPLIT_MB=0 and SPLIT_MB=1 with pre-chunked logs + offline diagnostics)
+        work_dir = self.tmp / "work"
+        out_nosplit = self.tmp / "out_nosplit"
+        out_split = self.tmp / "out_split"
+        bundle_name = "patchcraft-diag-MacBookPro15,4-20261213-120000"
+        stage_dir = work_dir / bundle_name
+        (stage_dir / "logs" / "unified_full").mkdir(parents=True)
+        out_nosplit.mkdir()
+        out_split.mkdir()
+        (stage_dir / "SUMMARY.md").write_text("# Summary\n", encoding="utf-8")
+        (stage_dir / "manifest.json").write_text(
+            json.dumps({"host": {"real_model": "MacBookPro15,4"}, "redaction": {"identifiers_redacted": False}}),
+            encoding="utf-8",
+        )
+
+        # Create 2.4 MiB incompressible-ish text log (random hex tokens) so both chunking and zip splitting engage
+        full_log = stage_dir / "logs" / "unified_full" / "unified_boot_full.log"
+        rng_lines = [f"2026-12-13 01:00:00 {os.urandom(36).hex()}\n" for _ in range(26000)]
+        original_log_bytes = "".join(rng_lines).encode("ascii")
+        full_log.write_bytes(original_log_bytes)
+
+        # Add ~1.6 MiB of incompressible offline_target/diagnostics .tracev3 files to force part4 split in SPLIT_MB=1 mode
+        self._make_mock_diagnostics_store(
+            stage_dir / "offline_target" / "diagnostics",
+            persist_sizes=[700000, 700000],
+            special_sizes=[250000],
+        )
+        # Remove test symlink & signpost from staged dir since copy_offline_diagnostics_store wouldn't put them there
+        (stage_dir / "offline_target" / "diagnostics" / "Persist" / "0000000000000099.tracev3").unlink()
+        shutil.rmtree(stage_dir / "offline_target" / "diagnostics" / "Signpost")
+        shutil.rmtree(stage_dir / "offline_target" / "uuidtext")
+
+        zsh_driver = f"""
+source "{lib_script}"
+WORK_DIR="{work_dir}"
+STAGE_DIR="{stage_dir}"
+BUNDLE_NAME="{bundle_name}"
+LOG_FILE="{work_dir}/test.log"
+UNIFIED_LOG_CHUNK_MB=1
+parts="$(chunk_unified_full_log "{full_log}" 1)"
+print -r -- "PARTS=$parts"
+OUT_DIR="{out_nosplit}"
+SPLIT_MB=0
+OUTPUT_ARCHIVES=()
+package_archives
+OUT_DIR="{out_split}"
+SPLIT_MB=1
+OUTPUT_ARCHIVES=()
+package_archives
+"""
+        run_pkg = subprocess.run(["/bin/zsh", "-c", zsh_driver], capture_output=True, text=True, check=False)
+        self.assertEqual(run_pkg.returncode, 0, msg=run_pkg.stdout + "\n" + run_pkg.stderr)
+        self.assertIn("PARTS=3", run_pkg.stdout)
+
+        # Verify single-archive (--no-split / --upload) zip contains chunked part001..003 and byte-exact log
+        nosplit_zips = sorted(out_nosplit.glob("*.zip"))
+        self.assertEqual(len(nosplit_zips), 1)
+        with zipfile.ZipFile(nosplit_zips[0], "r") as zf:
+            names = set(zf.namelist())
+            self.assertNotIn(f"{bundle_name}/logs/unified_full/unified_boot_full.log", names)
+            part_names = sorted(n for n in names if "/logs/unified_full/unified_boot_full_part" in n)
+            self.assertEqual(len(part_names), 3)
+            reconstructed = b"".join(zf.read(n) for n in part_names)
+            self.assertEqual(reconstructed, original_log_bytes)
+
+        # Verify split-archive (SPLIT_MB=1) created core + unified-log + offline-diagnostics parts and merges cleanly
+        split_zips = sorted(out_split.glob("*.zip"))
+        split_names = [p.name for p in split_zips]
+        self.assertTrue(any("part1-core.zip" in n for n in split_names), msg=split_names)
+        self.assertTrue(any("unified-log.zip" in n for n in split_names), msg=split_names)
+        self.assertTrue(any("offline-diagnostics.zip" in n for n in split_names), msg=split_names)
+
+        merged_dir = self.tmp / "merged_split"
+        res_merge = subprocess.run(
+            [sys.executable, str(TRIAGE), *[str(p) for p in split_zips], "--extract", str(merged_dir)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_merge.returncode, 0, msg=res_merge.stderr)
+        merged_root = merged_dir / bundle_name
+        merged_log_parts = sorted((merged_root / "logs" / "unified_full").glob("unified_boot_full_part*.log"))
+        self.assertGreaterEqual(len(merged_log_parts), 2)
+        self.assertEqual(b"".join(p.read_bytes() for p in merged_log_parts), original_log_bytes)
+        self.assertTrue((merged_root / "offline_target" / "diagnostics" / "version.plist").is_file())
+        self.assertTrue((merged_root / "offline_target" / "diagnostics" / "Persist" / "0000000000000001.tracev3").is_file())
+        self.assertTrue((merged_root / "offline_target" / "diagnostics" / "Persist" / "0000000000000002.tracev3").is_file())
+        self.assertTrue((merged_root / "offline_target" / "diagnostics" / "Special" / "0000000000000101.tracev3").is_file())
+
+    def test_collector_end_to_end_target_offline_diagnostics_and_redact_skip(self) -> None:
+        # Build a mock APFS System + Data target pair ("MockTahoe" + "MockTahoe - Data")
+        sys_vol = self.tmp / "MockTahoe"
+        data_vol = self.tmp / "MockTahoe - Data"
+        (sys_vol / "System" / "Library" / "CoreServices").mkdir(parents=True)
+        (sys_vol / "System" / "Library" / "CoreServices" / "SystemVersion.plist").write_text(
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+            '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+            '<plist version="1.0"><dict>'
+            '<key>ProductVersion</key><string>26.7.3</string>'
+            '<key>ProductBuildVersion</key><string>25G342</string>'
+            '</dict></plist>\n',
+            encoding="utf-8",
+        )
+        self._make_mock_diagnostics_store(
+            data_vol / "private" / "var" / "db" / "diagnostics",
+            persist_sizes=[16384],
+            special_sizes=[8192],
+        )
+
+        # Load collector functions without main "$@" to exercise collect_offline_target + summary + packaging
+        # across all offline diagnostics modes without scanning the host's live unified log datastore.
+        src_lines = COLLECTOR.read_text(encoding="utf-8").splitlines()
+        lib_script = self.tmp / "collector_lib_offline.zsh"
+        lib_script.write_text("\n".join(src_lines[:-1]) + "\n", encoding="utf-8")
+
+        def run_offline_stage(name: str, target_path: Path, *, include_unified: int, redact: int) -> Path:
+            wdir = self.tmp / f"w_{name}"
+            odir = self.tmp / f"o_{name}"
+            bname = f"patchcraft-diag-MacBookPro15,4-20261213-12000{name[-1]}"
+            sdir = wdir / bname
+            sdir.mkdir(parents=True)
+            odir.mkdir()
+            driver = f"""
+source "{lib_script}"
+WORK_DIR="{wdir}"
+STAGE_DIR="{sdir}"
+OUT_DIR="{odir}"
+BUNDLE_NAME="{bname}"
+LOG_FILE="{sdir}/collection.log"
+: > "$LOG_FILE"
+TARGET_VOL="{target_path}"
+INCLUDE_UNIFIED_LOG={include_unified}
+REDACT_IDENTIFIERS={redact}
+SPLIT_MB=0
+OUTPUT_ARCHIVES=()
+collect_offline_target
+generate_summary_and_manifest
+package_archives
+"""
+            res = subprocess.run(["/bin/zsh", "-c", driver], capture_output=True, text=True, check=False)
+            self.assertEqual(res.returncode, 0, msg=res.stdout + "\n" + res.stderr)
+            zips = sorted(odir.glob("patchcraft-diag-*.zip"))
+            self.assertEqual(len(zips), 1)
+            return zips[0]
+
+        # 1. Default private mode captures bounded offline_target/diagnostics/ and skips uuidtext/Signpost/symlinks
+        priv_zip = run_offline_stage("priv1", sys_vol, include_unified=1, redact=0)
+        res_priv_json = subprocess.run(
+            [sys.executable, str(TRIAGE), str(priv_zip), "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_priv_json.returncode, 0, msg=res_priv_json.stderr)
+        priv_rep = json.loads(res_priv_json.stdout)
+        ds = priv_rep["offline_target"]["diagnostics_store"]
+        self.assertTrue(ds["present"])
+        self.assertTrue(ds["has_version_plist"])
+        self.assertEqual(ds["tracev3_count"], 2)
+        self.assertEqual(ds["timesync_count"], 1)
+        self.assertEqual(priv_rep["manifest"]["panic_install"]["offline_diagnostics_files"], 2)
+
+        with zipfile.ZipFile(priv_zip, "r") as zf:
+            names = zf.namelist()
+            self.assertFalse(any("uuidtext" in n for n in names))
+            self.assertFalse(any("Signpost" in n for n in names))
+            self.assertFalse(any("0000000000000099.tracev3" in n for n in names))
+
+        res_priv_safe = subprocess.run(
+            [sys.executable, str(TRIAGE), str(priv_zip), "--check-safety"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_priv_safe.returncode, 0, msg=res_priv_safe.stderr)
+
+        # 2. --redact-identifiers mode skips raw binary .tracev3 so unredacted binaries never enter public bundles
+        red_zip = run_offline_stage("red2", sys_vol, include_unified=1, redact=1)
+        res_red_json = subprocess.run(
+            [sys.executable, str(TRIAGE), str(red_zip), "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_red_json.returncode, 0, msg=res_red_json.stderr)
+        red_rep = json.loads(res_red_json.stdout)
+        self.assertFalse(red_rep["offline_target"]["diagnostics_store"]["present"])
+        self.assertIn("--redact-identifiers", red_rep["manifest"]["panic_install"]["offline_diagnostics_status"])
+
+        res_red_chk = subprocess.run(
+            [sys.executable, str(TRIAGE), str(red_zip), "--check-redaction"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_red_chk.returncode, 0, msg=res_red_chk.stderr)
+
+        # 3. Empty readable diagnostics dir reports "not found" rather than "unavailable (needs admin access)"
+        empty_sys = self.tmp / "EmptyVol"
+        (empty_sys / "private" / "var" / "db" / "diagnostics").mkdir(parents=True)
+        empty_zip = run_offline_stage("empty3", empty_sys, include_unified=1, redact=0)
+        res_empty_json = subprocess.run(
+            [sys.executable, str(TRIAGE), str(empty_zip), "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_empty_json.returncode, 0, msg=res_empty_json.stderr)
+        empty_rep = json.loads(res_empty_json.stdout)
+        self.assertEqual(empty_rep["manifest"]["panic_install"]["offline_diagnostics_status"], "not found")
+
+        # 4. Full CLI run with --target and --no-unified-log records skip status cleanly
+        out_cli = self.tmp / "e2e_cli_nounified"
+        out_cli.mkdir()
+        run_cli = subprocess.run(
+            [
+                "/bin/zsh",
+                str(COLLECTOR),
+                "--non-interactive",
+                "--no-sudo",
+                "--no-reveal",
+                "--no-split",
+                "--no-unified-log",
+                "--target",
+                str(sys_vol),
+                "--out",
+                str(out_cli),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(run_cli.returncode, 0, msg=run_cli.stdout + "\n" + run_cli.stderr)
+        cli_zip = sorted(out_cli.glob("patchcraft-diag-*.zip"))[0]
+        res_cli_json = subprocess.run(
+            [sys.executable, str(TRIAGE), str(cli_zip), "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_cli_json.returncode, 0, msg=res_cli_json.stderr)
+        cli_rep = json.loads(res_cli_json.stdout)
+        self.assertFalse(cli_rep["offline_target"]["diagnostics_store"]["present"])
+        self.assertIn("--no-unified-log", cli_rep["manifest"]["panic_install"]["offline_diagnostics_status"])
+
+
 if __name__ == "__main__":
     unittest.main()

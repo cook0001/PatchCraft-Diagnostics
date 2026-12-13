@@ -167,8 +167,8 @@ PCENC_STREAM_CHUNK = 65536
 DEFAULT_KEY_DIR = Path.home() / ".config" / "patchcraft" / "log-keys"
 
 MAX_ZIP_ENTRIES = 20000
-MAX_ZIP_ENTRY_BYTES = 256 * 1024 * 1024
-MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES = 1024 * 1024 * 1024
+MAX_ZIP_ENTRY_BYTES = 512 * 1024 * 1024
+MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES = 2 * 1024 * 1024 * 1024
 ZIP_BOMB_RATIO_THRESHOLD = 1000
 ZIP_BOMB_RATIO_MIN_UNCOMPRESSED = 16 * 1024 * 1024
 
@@ -575,6 +575,7 @@ class BundleReader:
         if self._decrypt_out is not None and len(pcenc_sources) > 1 and not Path(self._decrypt_out).is_dir():
             raise ValueError("--decrypt-out must be an existing directory when decrypting multiple .pcenc files.")
 
+        total_uncompressed = 0
         for src in self.sources:
             if not src.exists():
                 raise FileNotFoundError(f"Bundle path does not exist: {src}")
@@ -611,7 +612,6 @@ class BundleReader:
                 infos = zf.infolist()
                 if len(infos) > MAX_ZIP_ENTRIES:
                     raise ValueError(f"Zip safety limit exceeded: {len(infos)} entries > max {MAX_ZIP_ENTRIES} ({src.name}).")
-                total_uncompressed = 0
                 for info in infos:
                     if info.is_dir():
                         continue
@@ -736,13 +736,31 @@ class BundleReader:
             target = (out_root / rel).resolve()
             if out_root not in target.parents and target != out_root:
                 continue
+            entry = self._index.get(rel)
+            if entry is None:
+                continue
             target.parent.mkdir(parents=True, exist_ok=True)
-            data = self.read_bytes(rel)
-            if data is not None:
+            kind, handle, member, _ = entry
+            src_fp = handle.open("rb") if kind == "dir" else handle.open(member, "r")
+            with src_fp:
                 fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
-                with os.fdopen(fd, "wb") as fp:
-                    fp.write(data)
-                os.chmod(target, 0o644)
+                written = 0
+                try:
+                    with os.fdopen(fd, "wb") as dst_fp:
+                        while True:
+                            chunk = src_fp.read(1024 * 1024)
+                            if not chunk:
+                                break
+                            written += len(chunk)
+                            if written > MAX_ZIP_ENTRY_BYTES:
+                                raise ValueError(
+                                    f"Safety limit exceeded while extracting '{rel}' (> {MAX_ZIP_ENTRY_BYTES} bytes uncompressed)."
+                                )
+                            dst_fp.write(chunk)
+                except Exception:
+                    target.unlink(missing_ok=True)
+                    raise
+            os.chmod(target, 0o644)
         return out_root
 
     def iter_text_files(self) -> Iterator[tuple[str, str]]:
@@ -2070,6 +2088,10 @@ def build_triage_report(bundle: BundleReader) -> dict[str, Any]:
             if ":" in line:
                 k, v = line.split(":", 1)
                 tmeta[k.strip().lower().replace(" ", "_")] = v.strip()
+        diag_store_files = bundle.list_files("offline_target/diagnostics/")
+        tracev3_files = [r for r in diag_store_files if r.endswith(".tracev3")]
+        timesync_files = [r for r in diag_store_files if r.endswith(".timesync")]
+        diag_store_bytes = sum(bundle.file_size(r) for r in diag_store_files)
         offline_info = {
             "target_info_present": bool(tinfo_text),
             "drive_info_present": bool(bundle.read_text("offline_target/drive_info.txt")),
@@ -2080,6 +2102,13 @@ def build_triage_report(bundle: BundleReader) -> dict[str, Any]:
             "media_name": tmeta.get("media_name", ""),
             "patcher_logs": offline_logs,
             "diagnostic_reports": _summarize_diagnostic_reports(bundle, "offline_target/diagnostic_reports/"),
+            "diagnostics_store": {
+                "present": bool(tracev3_files),
+                "has_version_plist": "offline_target/diagnostics/version.plist" in diag_store_files,
+                "tracev3_count": len(tracev3_files),
+                "timesync_count": len(timesync_files),
+                "total_bytes": diag_store_bytes,
+            },
         }
 
     cpu_line = ""
@@ -2377,11 +2406,16 @@ def render_text_report(report: dict[str, Any]) -> str:
         off = report["offline_target"]
         off_bus = ", ".join(p for p in (off.get("device_location"), off.get("bus_protocol"), off.get("apfs_container")) if p)
         off_bus_str = f" [{off_bus}]" if off_bus else ""
+        diag_store = off.get("diagnostics_store") or {}
+        diag_store_str = ""
+        if diag_store.get("present"):
+            mb = max(1, (int(diag_store.get("total_bytes", 0)) + 1048575) // 1048576)
+            diag_store_str = f", diagnostics_store={diag_store.get('tracev3_count', 0)} tracev3 (~{mb} MB)"
         lines.append("")
         lines.append(
             f"Offline Target Volume{off_bus_str}: {len(off['patcher_logs'])} patcher logs, "
             f"{len(off['diagnostic_reports'])} diagnostic reports, "
-            f"drive_info={off.get('drive_info_present', False)}"
+            f"drive_info={off.get('drive_info_present', False)}{diag_store_str}"
         )
 
     shots = report.get("screenshots", [])

@@ -12,7 +12,7 @@
 emulate -L zsh
 setopt NULL_GLOB
 
-SCRIPT_VERSION="1.3.0"
+SCRIPT_VERSION="1.3.1"
 SCRIPT_PATH="${0:A}"
 SCRIPT_DIR="${SCRIPT_PATH:h}"
 
@@ -46,6 +46,8 @@ NON_INTERACTIVE=0
 REVEAL_OUTPUT=1
 FORCE_TERMINAL=0
 SPLIT_MB=24
+UNIFIED_LOG_CHUNK_MB=128
+OFFLINE_DIAG_MAX_BYTES=$(( 48 * 1024 * 1024 ))
 REDACT_IDENTIFIERS=0
 OPENCORE_LOGS_ONLY_DIR=""
 OPENCORE_LOGS_OWNER=""
@@ -109,6 +111,9 @@ OFFLINE_MACOS=""
 OFFLINE_DRIVE=""
 OFFLINE_ENCRYPTION=""
 OFFLINE_VERIFY=""
+OFFLINE_DIAG_FILES=0
+OFFLINE_DIAG_BYTES=0
+OFFLINE_DIAG_STATUS="none"
 SPLIT_MODE=0
 typeset -a OUTPUT_ARCHIVES
 typeset -a SECTION_STATUSES
@@ -1075,12 +1080,127 @@ run_opencore_logs_only() {
     exit 0
 }
 
+# Copy a bounded subset of an offline volume's /private/var/db/diagnostics store
+# (version.plist, timesync, and newest Special/HighVolume/Persist .tracev3 files) so
+# /usr/bin/log show --directory can decode it offline without copying uuidtext.
+copy_offline_diagnostics_store() {
+    local src_dir="$1"
+    local dst_dir="$2"
+    local max_bytes="${3:-$OFFLINE_DIAG_MAX_BYTES}"
+
+    [[ -d "$src_dir" && ! -L "$src_dir" && -r "$src_dir" ]] || return 1
+    [[ "$max_bytes" == <-> && $max_bytes -gt 0 ]] || return 1
+
+    local total_bytes=0 trace_count=0 f fsize
+    /bin/rm -rf "$dst_dir"
+    /bin/mkdir -p "$dst_dir/Persist" "$dst_dir/Special" "$dst_dir/HighVolume" "$dst_dir/timesync"
+
+    if [[ -f "$src_dir/version.plist" && ! -L "$src_dir/version.plist" && -r "$src_dir/version.plist" ]]; then
+        fsize="$(/usr/bin/stat -f%z "$src_dir/version.plist" 2>/dev/null || echo 0)"
+        if [[ "$fsize" == <-> && $fsize -gt 0 && $fsize -le 1048576 && $(( total_bytes + fsize )) -le $max_bytes ]]; then
+            if /bin/cp -X "$src_dir/version.plist" "$dst_dir/version.plist" 2>/dev/null; then
+                total_bytes=$(( total_bytes + fsize ))
+            fi
+        fi
+    fi
+
+    if [[ -d "$src_dir/timesync" && ! -L "$src_dir/timesync" && -r "$src_dir/timesync" ]]; then
+        local ts_limit=$(( 4 * 1024 * 1024 ))
+        local ts_bytes=0
+        for f in "$src_dir"/timesync/*.timesync(N.om); do
+            [[ -f "$f" && ! -L "$f" && -r "$f" ]] || continue
+            fsize="$(/usr/bin/stat -f%z "$f" 2>/dev/null || echo 0)"
+            [[ "$fsize" == <-> && $fsize -gt 0 ]] || continue
+            if (( ts_bytes + fsize > ts_limit || total_bytes + fsize > max_bytes )); then
+                break
+            fi
+            if /bin/cp -X "$f" "$dst_dir/timesync/${f:t}" 2>/dev/null; then
+                ts_bytes=$(( ts_bytes + fsize ))
+                total_bytes=$(( total_bytes + fsize ))
+            fi
+        done
+    fi
+
+    local special_limit=$(( max_bytes / 4 ))
+    local highvol_limit=$(( max_bytes / 12 ))
+    local bucket bucket_limit bucket_bytes
+    for bucket in Special HighVolume Persist; do
+        [[ -d "$src_dir/$bucket" && ! -L "$src_dir/$bucket" && -r "$src_dir/$bucket" ]] || continue
+        case "$bucket" in
+            Special)    bucket_limit=$special_limit ;;
+            HighVolume) bucket_limit=$highvol_limit ;;
+            Persist)    bucket_limit=$(( max_bytes - total_bytes )) ;;
+        esac
+        bucket_bytes=0
+        for f in "$src_dir/$bucket"/*.tracev3(N.om); do
+            [[ -f "$f" && ! -L "$f" && -r "$f" ]] || continue
+            fsize="$(/usr/bin/stat -f%z "$f" 2>/dev/null || echo 0)"
+            [[ "$fsize" == <-> && $fsize -gt 0 ]] || continue
+            if (( total_bytes + fsize > max_bytes || bucket_bytes + fsize > bucket_limit )); then
+                break
+            fi
+            if /bin/cp -X "$f" "$dst_dir/$bucket/${f:t}" 2>/dev/null; then
+                bucket_bytes=$(( bucket_bytes + fsize ))
+                total_bytes=$(( total_bytes + fsize ))
+                ((trace_count++))
+            fi
+        done
+    done
+
+    if (( trace_count == 0 )); then
+        /bin/rm -rf "$dst_dir"
+        return 1
+    fi
+
+    local sub
+    for sub in Persist Special HighVolume timesync; do
+        /bin/rmdir "$dst_dir/$sub" 2>/dev/null || true
+    done
+    return 0
+}
+
+# Split an oversized full unified log into <= chunk_mb parts so no single zip member
+# blows past triage safety limits (including when --no-split or --upload is active).
+chunk_unified_full_log() {
+    local src_log="$1"
+    local chunk_mb="$2"
+    local out_dir="${src_log:h}"
+    local tmp_dir="${WORK_DIR:-$out_dir}/unified_chunks"
+
+    [[ -f "$src_log" && "$chunk_mb" == <-> && $chunk_mb -gt 0 ]] || return 1
+
+    /bin/rm -rf "$tmp_dir"
+    /bin/mkdir -p "$tmp_dir"
+    if ! /usr/bin/split -b "${chunk_mb}m" -a 3 "$src_log" "$tmp_dir/part_"; then
+        /bin/rm -rf "$tmp_dir"
+        return 1
+    fi
+
+    /bin/rm -f "$out_dir"/unified_boot_full_part*.log
+    local part_idx=0 cf part_num
+    for cf in "$tmp_dir"/part_*; do
+        [[ -f "$cf" ]] || continue
+        ((part_idx++))
+        part_num="$(/usr/bin/printf '%03d' "$part_idx")"
+        /bin/mv "$cf" "$out_dir/unified_boot_full_part${part_num}.log"
+    done
+    /bin/rm -rf "$tmp_dir"
+
+    if (( part_idx > 0 )); then
+        /bin/rm -f "$src_log"
+        print -r -- "$part_idx"
+        return 0
+    fi
+    return 1
+}
+
 # Read-only root helper invoked once via osascript or sudo when user approves elevation.
 run_privileged_helper() {
     local priv_dir="$1"
     local caller_uid="$2"
     local caller_gid="$3"
     local offline_target="${4:-}"
+    local collect_offline_diag="${5:-1}"
 
     if [[ $EUID -ne 0 ]]; then
         print -r -- "Privileged helper requires root." >&2
@@ -1261,6 +1381,9 @@ run_privileged_helper() {
             [[ -f "$df" && -r "$df" ]] || continue
             /bin/cp "$df" "$priv_dir/offline_diag/PanicReporter_${df:t}" 2>/dev/null || true
         done
+        if [[ "$collect_offline_diag" == "1" && -d "$data_root/private/var/db/diagnostics" ]]; then
+            copy_offline_diagnostics_store "$data_root/private/var/db/diagnostics" "$priv_dir/offline_diagnostics" || true
+        fi
 
         # Read-only file system check of the panic install, the verify half of Disk Utility's
         # First Aid (diskutil verifyVolume never repairs)
@@ -1408,15 +1531,18 @@ run_optional_elevation() {
     local priv_dir="$WORK_DIR/privileged"
     /bin/mkdir -p "$priv_dir"
 
-    local uid gid
+    local uid gid priv_collect_off_diag=1
     uid="$(/usr/bin/id -u)"
     gid="$(/usr/bin/id -g)"
+    if [[ $INCLUDE_UNIFIED_LOG -eq 0 || $REDACT_IDENTIFIERS -eq 1 ]]; then
+        priv_collect_off_diag=0
+    fi
 
     if [[ $EUID -eq 0 ]]; then
         ELEVATED=1
         ELEVATION_METHOD="already_root"
         log_msg "Running as root; collecting EFI partitions, dmesg, and protected system logs."
-        /bin/zsh "$SCRIPT_PATH" --privileged-helper "$priv_dir" "$uid" "$gid" "$TARGET_VOL" || log_warn "Privileged helper exited with errors"
+        /bin/zsh "$SCRIPT_PATH" --privileged-helper "$priv_dir" "$uid" "$gid" "$TARGET_VOL" "$priv_collect_off_diag" || log_warn "Privileged helper exited with errors"
         record_section "elevation" "ok" "already_root"
         return 0
     fi
@@ -1455,14 +1581,15 @@ If you click Skip, all standard hardware, patcher, crash, and unified logs are s
     if [[ $do_elevate -eq 1 ]]; then
         log_msg "Requesting one-time admin authorization for read-only EFI/dmesg capture..."
         if [[ $USE_DIALOGS -eq 1 ]]; then
-            if /usr/bin/osascript - "$SCRIPT_PATH" "$priv_dir" "$uid" "$gid" "$TARGET_VOL" <<'APPLESCRIPT' >/dev/null 2>&1
+            if /usr/bin/osascript - "$SCRIPT_PATH" "$priv_dir" "$uid" "$gid" "$TARGET_VOL" "$priv_collect_off_diag" <<'APPLESCRIPT' >/dev/null 2>&1
 on run argv
     set scriptPath to item 1 of argv
     set privDir to item 2 of argv
     set uidStr to item 3 of argv
     set gidStr to item 4 of argv
     set targetVol to item 5 of argv
-    set cmd to "/bin/zsh " & quoted form of scriptPath & " --privileged-helper " & quoted form of privDir & " " & quoted form of uidStr & " " & quoted form of gidStr & " " & quoted form of targetVol
+    set collectOffDiag to item 6 of argv
+    set cmd to "/bin/zsh " & quoted form of scriptPath & " --privileged-helper " & quoted form of privDir & " " & quoted form of uidStr & " " & quoted form of gidStr & " " & quoted form of targetVol & " " & quoted form of collectOffDiag
     do shell script cmd with administrator privileges
 end run
 APPLESCRIPT
@@ -1475,7 +1602,7 @@ APPLESCRIPT
                 record_section "elevation" "fallback" "authorization canceled or failed"
             fi
         else
-            if /usr/bin/sudo /bin/zsh "$SCRIPT_PATH" --privileged-helper "$priv_dir" "$uid" "$gid" "$TARGET_VOL"; then
+            if /usr/bin/sudo /bin/zsh "$SCRIPT_PATH" --privileged-helper "$priv_dir" "$uid" "$gid" "$TARGET_VOL" "$priv_collect_off_diag"; then
                 ELEVATED=1
                 ELEVATION_METHOD="sudo"
                 record_section "elevation" "ok" "sudo"
@@ -2372,10 +2499,19 @@ collect_unified_logs() {
         }
     }' "$kernel_boot_log" "$full_log" 2>/dev/null || true
 
-    local full_bytes kern_bytes
+    local full_bytes kern_bytes full_parts=1 chunk_limit_bytes
     full_bytes="$(/usr/bin/stat -f%z "$full_log" 2>/dev/null || echo 0)"
     kern_bytes="$(/usr/bin/stat -f%z "$kernel_boot_log" 2>/dev/null || echo 0)"
-    record_section "unified_logs" "ok" "kernel=${boot_win_args[*]} (${kern_bytes}B) full=${full_win_args[*]} (${full_bytes}B)"
+    chunk_limit_bytes=$(( UNIFIED_LOG_CHUNK_MB * 1024 * 1024 ))
+    if [[ "$full_bytes" == <-> && $full_bytes -gt $chunk_limit_bytes ]]; then
+        log_msg "Splitting full unified log ($(( full_bytes / 1048576 )) MB) into ${UNIFIED_LOG_CHUNK_MB} MB parts..."
+        full_parts="$(chunk_unified_full_log "$full_log" "$UNIFIED_LOG_CHUNK_MB" || echo 1)"
+    fi
+    if (( full_parts > 1 )); then
+        record_section "unified_logs" "ok" "kernel=${boot_win_args[*]} (${kern_bytes}B) full=${full_win_args[*]} (${full_bytes}B, ${full_parts} parts)"
+    else
+        record_section "unified_logs" "ok" "kernel=${boot_win_args[*]} (${kern_bytes}B) full=${full_win_args[*]} (${full_bytes}B)"
+    fi
 }
 
 collect_t2_boot_signals() {
@@ -2614,10 +2750,53 @@ collect_offline_target() {
         done
     fi
 
+    OFFLINE_DIAG_FILES=0
+    OFFLINE_DIAG_BYTES=0
+    OFFLINE_DIAG_STATUS="none"
+    if [[ $INCLUDE_UNIFIED_LOG -eq 0 ]]; then
+        OFFLINE_DIAG_STATUS="skipped (--no-unified-log)"
+    elif [[ $REDACT_IDENTIFIERS -eq 1 ]]; then
+        OFFLINE_DIAG_STATUS="skipped (--redact-identifiers; binary tracev3 cannot be text-redacted)"
+    else
+        local off_diag_dst="$STAGE_DIR/offline_target/diagnostics"
+        if [[ -d "$WORK_DIR/privileged/offline_diagnostics" ]]; then
+            /bin/rm -rf "$off_diag_dst"
+            /bin/mv "$WORK_DIR/privileged/offline_diagnostics" "$off_diag_dst" 2>/dev/null || true
+        elif [[ -d "$data_root/private/var/db/diagnostics" ]]; then
+            copy_offline_diagnostics_store "$data_root/private/var/db/diagnostics" "$off_diag_dst" || true
+        fi
+        if [[ -d "$off_diag_dst" ]]; then
+            local df dsz
+            for df in "$off_diag_dst"/**/*.tracev3(N.); do
+                ((OFFLINE_DIAG_FILES++))
+            done
+            for df in "$off_diag_dst"/**/*(N.); do
+                dsz="$(/usr/bin/stat -f%z "$df" 2>/dev/null || echo 0)"
+                [[ "$dsz" == <-> ]] && OFFLINE_DIAG_BYTES=$(( OFFLINE_DIAG_BYTES + dsz ))
+            done
+            if (( OFFLINE_DIAG_FILES > 0 )); then
+                OFFLINE_DIAG_STATUS="captured (${OFFLINE_DIAG_FILES} tracev3, ${OFFLINE_DIAG_BYTES}B)"
+            else
+                /bin/rm -rf "$off_diag_dst"
+                OFFLINE_DIAG_STATUS="not found"
+            fi
+        elif [[ -d "$data_root/private/var/db/diagnostics" && ! -r "$data_root/private/var/db/diagnostics" ]]; then
+            OFFLINE_DIAG_STATUS="unavailable (needs admin access)"
+        else
+            OFFLINE_DIAG_STATUS="not found"
+        fi
+    fi
+
+    {
+        print -r -- ""
+        print -r -- "=== Target private/var/db/diagnostics ==="
+        print -r -- "Status: $OFFLINE_DIAG_STATUS"
+    } | sanitize_text >> "$STAGE_DIR/offline_target/target_info.txt"
+
     collect_offline_drive_report "$sys_root" "$data_root"
 
     OFFLINE_CAPTURED=1
-    record_section "offline_target" "ok" "patcher_logs=$off_logs diag=$off_diags var_log=$off_vars"
+    record_section "offline_target" "ok" "patcher_logs=$off_logs diag=$off_diags var_log=$off_vars diagnostics=$OFFLINE_DIAG_STATUS"
 }
 
 # Report on the drive of the panic install: which disk it is on and how it is connected, its
@@ -2854,6 +3033,11 @@ generate_summary_and_manifest() {
             print -r -- "- Drive: ${OFFLINE_DRIVE:-unknown}"
             print -r -- "- Encryption: ${OFFLINE_ENCRYPTION:-unknown}"
             print -r -- "- File system check: $OFFLINE_VERIFY"
+            if (( OFFLINE_DIAG_FILES > 0 )); then
+                print -r -- "- Offline unified log store: $OFFLINE_DIAG_FILES .tracev3 file(s) (~$(( (OFFLINE_DIAG_BYTES + 1048575) / 1048576 )) MB, unredacted binary) in \`offline_target/diagnostics/\`"
+            elif [[ -n "$OFFLINE_DIAG_STATUS" && "$OFFLINE_DIAG_STATUS" != "none" ]]; then
+                print -r -- "- Offline unified log store: $OFFLINE_DIAG_STATUS"
+            fi
             print -r -- "- Details: \`offline_target/drive_info.txt\`, \`offline_target/verify_volume.txt\`"
         else
             print -r -- "- The macOS running now (or not specified)"
@@ -2947,7 +3131,10 @@ generate_summary_and_manifest() {
         print -r -- "    \"macos\": \"$(json_escape "$OFFLINE_MACOS")\","
         print -r -- "    \"drive\": \"$(json_escape "$OFFLINE_DRIVE")\","
         print -r -- "    \"encryption\": \"$(json_escape "$OFFLINE_ENCRYPTION")\","
-        print -r -- "    \"file_system_check\": \"$(json_escape "$(sanitize_string "$OFFLINE_VERIFY")")\""
+        print -r -- "    \"file_system_check\": \"$(json_escape "$(sanitize_string "$OFFLINE_VERIFY")")\","
+        print -r -- "    \"offline_diagnostics_files\": $OFFLINE_DIAG_FILES,"
+        print -r -- "    \"offline_diagnostics_bytes\": $OFFLINE_DIAG_BYTES,"
+        print -r -- "    \"offline_diagnostics_status\": \"$(json_escape "$OFFLINE_DIAG_STATUS")\""
         print -r -- "  },"
         print -r -- "  \"t2\": {"
         print -r -- "    \"bridge_firmware\": \"$(json_escape "$T2_BRIDGE_FIRMWARE")\","
@@ -3010,6 +3197,56 @@ generate_summary_and_manifest() {
     } > "$STAGE_DIR/manifest.json"
 }
 
+package_split_offline_diagnostics() {
+    local max_bytes="$1"
+    local diag_zip="$OUT_DIR/${BUNDLE_NAME}-part4-offline-diagnostics.zip"
+    /bin/rm -f "$diag_zip"
+    (cd "$WORK_DIR" && /usr/bin/zip -rq "$diag_zip" "${BUNDLE_NAME}/SUMMARY.md" "${BUNDLE_NAME}/manifest.json" "${BUNDLE_NAME}/offline_target/diagnostics")
+    local diag_zip_size
+    diag_zip_size="$(/usr/bin/stat -f%z "$diag_zip" 2>/dev/null || echo 0)"
+    if [[ $diag_zip_size -le $max_bytes ]]; then
+        OUTPUT_ARCHIVES+=("$diag_zip")
+        return 0
+    fi
+
+    /bin/rm -f "$diag_zip"
+    local -a diag_rels=()
+    [[ -f "$STAGE_DIR/offline_target/diagnostics/version.plist" ]] && diag_rels+=("${BUNDLE_NAME}/offline_target/diagnostics/version.plist")
+    local sub f
+    for sub in timesync Special HighVolume Persist; do
+        for f in "$STAGE_DIR/offline_target/diagnostics/$sub"/*(N.); do
+            diag_rels+=("${BUNDLE_NAME}/offline_target/diagnostics/${sub}/${f:t}")
+        done
+    done
+
+    local raw_budget=$(( max_bytes * 92 / 100 ))
+    [[ $raw_budget -lt 65536 ]] && raw_budget=65536
+    local part_idx=0 batch_bytes=0 fsize rel part_zip
+    local -a batch=()
+    for rel in "${diag_rels[@]}"; do
+        fsize="$(/usr/bin/stat -f%z "$WORK_DIR/$rel" 2>/dev/null || echo 0)"
+        [[ "$fsize" == <-> ]] || fsize=0
+        if (( ${#batch[@]} > 0 && batch_bytes + fsize > raw_budget )); then
+            ((part_idx++))
+            part_zip="$OUT_DIR/${BUNDLE_NAME}-part4-${part_idx}-offline-diagnostics.zip"
+            /bin/rm -f "$part_zip"
+            (cd "$WORK_DIR" && /usr/bin/zip -rq "$part_zip" "${BUNDLE_NAME}/SUMMARY.md" "${BUNDLE_NAME}/manifest.json" "${batch[@]}")
+            OUTPUT_ARCHIVES+=("$part_zip")
+            batch=()
+            batch_bytes=0
+        fi
+        batch+=("$rel")
+        batch_bytes=$(( batch_bytes + fsize ))
+    done
+    if (( ${#batch[@]} > 0 )); then
+        ((part_idx++))
+        part_zip="$OUT_DIR/${BUNDLE_NAME}-part4-${part_idx}-offline-diagnostics.zip"
+        /bin/rm -f "$part_zip"
+        (cd "$WORK_DIR" && /usr/bin/zip -rq "$part_zip" "${BUNDLE_NAME}/SUMMARY.md" "${BUNDLE_NAME}/manifest.json" "${batch[@]}")
+        OUTPUT_ARCHIVES+=("$part_zip")
+    fi
+}
+
 package_archives() {
     log_msg "Packaging diagnostic archive..."
     local single_zip="$OUT_DIR/${BUNDLE_NAME}.zip"
@@ -3039,25 +3276,35 @@ package_archives() {
     /bin/rm -f "$single_zip"
 
     local core_zip="$OUT_DIR/${BUNDLE_NAME}-part1-core.zip"
+    local -a core_excludes=("-x" "${BUNDLE_NAME}/logs/unified_full/*")
+    local split_off_diag=0 split_shots=0
     /bin/rm -f "$core_zip"
-    (cd "$WORK_DIR" && /usr/bin/zip -rq "$core_zip" "$BUNDLE_NAME" -x "${BUNDLE_NAME}/logs/unified_full/*")
+    (cd "$WORK_DIR" && /usr/bin/zip -rq "$core_zip" "$BUNDLE_NAME" "${core_excludes[@]}")
 
     local core_size
     core_size="$(/usr/bin/stat -f%z "$core_zip" 2>/dev/null || echo 0)"
-    if [[ $core_size -gt $max_bytes && -d "$STAGE_DIR/screenshots" ]]; then
+    if [[ $core_size -gt $max_bytes && -d "$STAGE_DIR/offline_target/diagnostics" ]]; then
+        core_excludes+=("-x" "${BUNDLE_NAME}/offline_target/diagnostics/*")
+        split_off_diag=1
         /bin/rm -f "$core_zip"
-        (cd "$WORK_DIR" && /usr/bin/zip -rq "$core_zip" "$BUNDLE_NAME" -x "${BUNDLE_NAME}/logs/unified_full/*" -x "${BUNDLE_NAME}/screenshots/*")
-        OUTPUT_ARCHIVES+=("$core_zip")
-        local shot_zip="$OUT_DIR/${BUNDLE_NAME}-part3-screenshots.zip"
-        /bin/rm -f "$shot_zip"
-        (cd "$WORK_DIR" && /usr/bin/zip -rq "$shot_zip" "${BUNDLE_NAME}/SUMMARY.md" "${BUNDLE_NAME}/manifest.json" "${BUNDLE_NAME}/screenshots")
-        OUTPUT_ARCHIVES+=("$shot_zip")
-    else
-        OUTPUT_ARCHIVES+=("$core_zip")
+        (cd "$WORK_DIR" && /usr/bin/zip -rq "$core_zip" "$BUNDLE_NAME" "${core_excludes[@]}")
+        core_size="$(/usr/bin/stat -f%z "$core_zip" 2>/dev/null || echo 0)"
     fi
+    if [[ $core_size -gt $max_bytes && -d "$STAGE_DIR/screenshots" ]]; then
+        core_excludes+=("-x" "${BUNDLE_NAME}/screenshots/*")
+        split_shots=1
+        /bin/rm -f "$core_zip"
+        (cd "$WORK_DIR" && /usr/bin/zip -rq "$core_zip" "$BUNDLE_NAME" "${core_excludes[@]}")
+    fi
+    OUTPUT_ARCHIVES+=("$core_zip")
 
-    local full_log="$STAGE_DIR/logs/unified_full/unified_boot_full.log"
-    if [[ -s "$full_log" ]]; then
+    typeset -a full_logs=("$STAGE_DIR"/logs/unified_full/*.log(N.))
+    local raw_size=0 fl fl_sz
+    for fl in "${full_logs[@]}"; do
+        fl_sz="$(/usr/bin/stat -f%z "$fl" 2>/dev/null || echo 0)"
+        [[ "$fl_sz" == <-> ]] && raw_size=$(( raw_size + fl_sz ))
+    done
+    if (( raw_size > 0 )); then
         local log_zip="$OUT_DIR/${BUNDLE_NAME}-part2-unified-log.zip"
         /bin/rm -f "$log_zip"
         (cd "$WORK_DIR" && /usr/bin/zip -rq "$log_zip" "${BUNDLE_NAME}/SUMMARY.md" "${BUNDLE_NAME}/manifest.json" "${BUNDLE_NAME}/logs/unified_full")
@@ -3069,29 +3316,42 @@ package_archives() {
         else
             /bin/rm -f "$log_zip"
             local chunk_dir="$WORK_DIR/log_chunks"
+            /bin/rm -rf "$chunk_dir"
             /bin/mkdir -p "$chunk_dir"
-            local raw_size target_mb chunk_mb
-            raw_size="$(/usr/bin/stat -f%z "$full_log" 2>/dev/null || echo 1)"
+            local target_mb chunk_mb
             target_mb=$(( SPLIT_MB * 80 / 100 ))
             [[ $target_mb -lt 1 ]] && target_mb=1
             chunk_mb=$(( (raw_size * target_mb) / (log_zip_size + 1) ))
             [[ $chunk_mb -lt 1 ]] && chunk_mb=1
-            /usr/bin/split -b "${chunk_mb}m" "$full_log" "$chunk_dir/unified_boot_part_"
+            [[ $chunk_mb -gt $UNIFIED_LOG_CHUNK_MB ]] && chunk_mb=$UNIFIED_LOG_CHUNK_MB
+            /bin/cat "${full_logs[@]}" | /usr/bin/split -b "${chunk_mb}m" -a 3 - "$chunk_dir/unified_boot_part_"
 
-            local part_idx=0 cf part_stage part_zip
+            local part_idx=0 cf part_num part_stage part_zip
             for cf in "$chunk_dir"/unified_boot_part_*; do
                 [[ -f "$cf" ]] || continue
                 ((part_idx++))
+                part_num="$(/usr/bin/printf '%03d' "$part_idx")"
                 part_stage="$WORK_DIR/chunk_stage_${part_idx}/${BUNDLE_NAME}"
                 /bin/mkdir -p "$part_stage/logs/unified_full"
                 /bin/cp "$STAGE_DIR/SUMMARY.md" "$STAGE_DIR/manifest.json" "$part_stage/"
-                /bin/mv "$cf" "$part_stage/logs/unified_full/unified_boot_full_part${part_idx}.log"
+                /bin/mv "$cf" "$part_stage/logs/unified_full/unified_boot_full_part${part_num}.log"
                 part_zip="$OUT_DIR/${BUNDLE_NAME}-part2-${part_idx}-unified-log.zip"
                 /bin/rm -f "$part_zip"
                 (cd "$WORK_DIR/chunk_stage_${part_idx}" && /usr/bin/zip -rq "$part_zip" "$BUNDLE_NAME")
                 OUTPUT_ARCHIVES+=("$part_zip")
             done
         fi
+    fi
+
+    if [[ $split_shots -eq 1 ]]; then
+        local shot_zip="$OUT_DIR/${BUNDLE_NAME}-part3-screenshots.zip"
+        /bin/rm -f "$shot_zip"
+        (cd "$WORK_DIR" && /usr/bin/zip -rq "$shot_zip" "${BUNDLE_NAME}/SUMMARY.md" "${BUNDLE_NAME}/manifest.json" "${BUNDLE_NAME}/screenshots")
+        OUTPUT_ARCHIVES+=("$shot_zip")
+    fi
+
+    if [[ $split_off_diag -eq 1 ]]; then
+        package_split_offline_diagnostics "$max_bytes"
     fi
 }
 
@@ -3721,7 +3981,7 @@ main() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --privileged-helper)
-                run_privileged_helper "${2:-}" "${3:-}" "${4:-}" "${5:-}"
+                run_privileged_helper "${2:-}" "${3:-}" "${4:-}" "${5:-}" "${6:-1}"
                 exit 0
                 ;;
             --out)
