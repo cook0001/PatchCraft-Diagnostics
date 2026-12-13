@@ -2132,6 +2132,45 @@ collect_t2_arv_status() {
         for be in /System/Volumes/Preboot/*/System/Library/CoreServices/boot.efi(N); do
             scan_boot_efi_sbgmfns "$be"
         done
+        print -r -- ""
+        print -r -- "=== Preboot Down-Level Cryptexes ==="
+        local dl_dir dl_found=0
+        typeset -a dl_entries=()
+        for dl_dir in /System/Volumes/Preboot/*/downlevel/current(/N); do
+            dl_entries=("$dl_dir"/*(N))
+            print -r -- "--- Down-Level Preboot: ${dl_dir:h:h:t} ---"
+            if (( ${#dl_entries} > 0 )); then
+                /bin/ls -la "${dl_entries[@]}" 2>&1 || true
+            else
+                print -r -- "  (empty)"
+            fi
+            dl_found=1
+        done
+        if [[ $dl_found -eq 0 ]]; then
+            print -r -- "(none)"
+        fi
+        print -r -- ""
+        print -r -- "=== T2 Local Wi-Fi Firmware Staging ==="
+        local wifi_fw_root="/usr/local/share/firmware/wifi"
+        local wifi_chip_dir wifi_chip_count wifi_fw_found=0
+        if [[ -d "$wifi_fw_root" ]]; then
+            for wifi_chip_dir in "$wifi_fw_root"/C-4355__*(/N) "$wifi_fw_root"/C-4377__*(/N); do
+                [[ -d "$wifi_chip_dir" ]] || continue
+                wifi_chip_count="$(/bin/ls -1 "$wifi_chip_dir" 2>/dev/null | /usr/bin/wc -l | /usr/bin/tr -d ' ')"
+                print -r -- "${wifi_chip_dir:t}: ${wifi_chip_count} file(s)"
+                wifi_fw_found=1
+            done
+            if [[ $wifi_fw_found -eq 0 ]]; then
+                print -r -- "wifi_dir_present_no_t2_chips"
+            fi
+        else
+            print -r -- "(not staged: $wifi_fw_root missing)"
+        fi
+        local wlan_loaded
+        wlan_loaded="$(/usr/sbin/kextstat 2>/dev/null | /usr/bin/grep -E 'T2TahoeFixup|T2WLANHashstore|T2WLANInjector|AppleBCMWLANCore' || true)"
+        if [[ -n "$wlan_loaded" ]]; then
+            print -r -- "$wlan_loaded"
+        fi
     } | sanitize_text > "$STAGE_DIR/system/t2_arv_status.txt"
 
     local panic_raw
@@ -3005,6 +3044,55 @@ generate_summary_and_manifest() {
     safe_note="$(sanitize_string "$ISSUE_NOTE")"
     safe_target="$(sanitize_string "$TARGET_VOL")"
 
+    typeset -ga QUICK_HEALTH_NOTES=()
+    local t2_guid="94B73556-2197-4702-82A8-3E1337DAFBFB"
+    local is_t2_host=0 is_dropped_t2_host=0 expected_wifi_chip=""
+    case "$real_model" in
+        MacBookAir8,1|MacBookAir8,2)
+            is_t2_host=1; is_dropped_t2_host=1; expected_wifi_chip="C-4355__s-C1" ;;
+        MacBookAir9,1|MacBookPro15,4|MacBookPro16,3)
+            is_t2_host=1; is_dropped_t2_host=1; expected_wifi_chip="C-4377__s-B3" ;;
+        iMacPro1,1|MacBookPro15,1|MacBookPro15,2|MacBookPro15,3|Macmini8,1)
+            is_t2_host=1; is_dropped_t2_host=1 ;;
+        MacBookPro16,1|MacBookPro16,2|MacBookPro16,4|iMac20,1|iMac20,2|MacPro7,1)
+            is_t2_host=1 ;;
+    esac
+    local active_boot_args boot_args_len=0
+    active_boot_args="$(nvram_get_clean "7C436110-AB2A-4BBB-A880-FE41995C9F82:boot-args" || echo "")"
+    boot_args_len=${#active_boot_args}
+    local xnu_major="${xnu_rel%%.*}"
+
+    if [[ $is_t2_host -eq 1 ]]; then
+        local hc_pol
+        hc_pol="$(nvram_get_raw_value "${t2_guid}:AppleSecureBootPolicy" || echo "")"
+        if [[ -n "$hc_pol" && "$hc_pol" != "%00" && "$hc_pol" != "%00%00%00%00" && "$hc_pol" != "0" ]]; then
+            QUICK_HEALTH_NOTES+=("T2 Secure Boot Policy is not No Security ($hc_pol); set No Security in native Recovery Startup Security Utility.")
+        fi
+        local hc_coproc
+        hc_coproc="$(/usr/sbin/ioreg -l -w0 -p IODeviceTree -r -n platform -d 1 2>/dev/null | LC_ALL=C /usr/bin/awk -F'= ' '/"apple-coprocessor-version"/ {print $2; exit}' | /usr/bin/tr -d ' \t\r' || true)"
+        if [[ -z "$hc_coproc" || "$hc_coproc" == "<00000000>" ]]; then
+            QUICK_HEALTH_NOTES+=("apple-coprocessor-version missing or zero in IODeviceTree:/efi/platform (check OpenCore DataHub overrides).")
+        fi
+    fi
+
+    if [[ $IS_RECOVERY -eq 0 && " $active_boot_args " == *" -igfxvesa "* || $IS_RECOVERY -eq 0 && " $active_boot_args " == *" -wegoff "* ]]; then
+        QUICK_HEALTH_NOTES+=("Installer workaround graphics flag (-igfxvesa / -wegoff) is still active in desktop boot-args; uncheck T2 Installer Workaround and rebuild OpenCore.")
+    fi
+    if (( boot_args_len > 255 )); then
+        QUICK_HEALTH_NOTES+=("Active boot-args length is ${boot_args_len} chars (>255); trailing flags will be truncated in panic-screen photos.")
+    fi
+    if [[ $is_dropped_t2_host -eq 1 ]]; then
+        typeset -a hc_dl_files=(/System/Volumes/Preboot/*/downlevel/current/*(N))
+        if (( ${#hc_dl_files} > 0 )); then
+            QUICK_HEALTH_NOTES+=("Staged Preboot down-level Cryptex detected; ensure T2TahoeFixup >= 1.1.9 is installed before rebooting Tahoe.")
+        fi
+    fi
+    if [[ -n "$expected_wifi_chip" && "$xnu_major" == <-> && $xnu_major -ge 25 ]]; then
+        if [[ ! -d "/usr/local/share/firmware/wifi/${expected_wifi_chip}" ]]; then
+            QUICK_HEALTH_NOTES+=("Dropped T2 Wi-Fi model ($real_model) on Tahoe is missing /usr/local/share/firmware/wifi/${expected_wifi_chip}.")
+        fi
+    fi
+
     local ts_utc
     ts_utc="$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)"
 
@@ -3075,6 +3163,15 @@ generate_summary_and_manifest() {
             print -r -- "Kept on purpose for T2 research: serial numbers (Mac, MLB, USB devices, disks), ROM, UUIDs, spoofed serial NVRAM variables and OpenCore ApECID. Share this bundle privately."
         fi
         print -r -- ""
+        if [[ ${#QUICK_HEALTH_NOTES[@]} -gt 0 ]]; then
+            print -r -- "## Quick Health Checks"
+            print -r -- ""
+            local hcn
+            for hcn in "${QUICK_HEALTH_NOTES[@]}"; do
+                print -r -- "- $(sanitize_string "$hcn")"
+            done
+            print -r -- ""
+        fi
         if [[ ${#WARNINGS[@]} -gt 0 ]]; then
             print -r -- "## Warnings"
             print -r -- ""
@@ -4228,6 +4325,14 @@ main() {
     print -r -- "  - Patcher logs: $APP_LOG_COUNT | EFI trees: $EFI_COUNT | OpenCore/Lilu logs: $OC_LOG_COUNT"
     print -r -- "  - Diagnostic/panic reports: $PANIC_COUNT | /var/log files: $VAR_LOG_COUNT"
     print -r -- "  - Screenshots: $SCREENSHOT_COUNT captured, $ATTACHED_COUNT attached"
+    if [[ ${#QUICK_HEALTH_NOTES[@]} -gt 0 ]]; then
+        print -r -- ""
+        print -r -- "Quick Health Checks:"
+        local hc_item
+        for hc_item in "${QUICK_HEALTH_NOTES[@]}"; do
+            print -r -- "  ! $hc_item"
+        done
+    fi
     if [[ $SPLIT_MODE -eq 1 ]]; then
         print -r -- ""
         print -r -- "Bundle exceeded ${SPLIT_MB} MB, so it was split into ${#OUTPUT_ARCHIVES[@]} GitHub-uploadable .zip files."

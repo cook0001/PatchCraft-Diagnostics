@@ -71,14 +71,49 @@ PATCHER_ERROR_RE = re.compile(
 )
 
 INSTALLER_SIGNAL_RE = re.compile(
-    r"(An error occurred preparing|AMAuthInstall|TATSU|personaliz|UpdateBrainService|MobileSoftwareUpdate|msu_run_update|Activation ?Lock|osinstallersetupd.*(?:error|fail)|Error\s*-81|Error\s*14|BridgeOSUpdate.*(?:fail|error)|failed to load trust cache)",
+    r"(An error occurred preparing|AMAuthInstall|TATSU|personaliz|UpdateBrainService|MobileSoftwareUpdate|msu_run_update|Activation ?Lock|osinstallersetupd.*(?:error|fail)|Error\s*-81|Error\s*14|BridgeOSUpdate.*(?:fail|error)|failed to load trust cache|OSInstaller:\s*NVRAM has been cleared|failed to save.*boot-uuid)",
     re.IGNORECASE,
 )
 
 SYSTEM_SIGNAL_RE = re.compile(
-    r"(panic\(cpu|GPU Reset|GPU Hang|WindowServer.*\b(?:crash|fault|abort|timeout)\b|AMFI.*\b(?:kill|reject|invalid)\b|Code Signature Invalid|IO80211.*\b(?:fail|error|timeout)\b|kdk.*\b(?:fail|error|missing)\b|Sandbox:.*deny|(?:AppleSEP|IOBufferCopyController|AppleUSBiBridge|BridgeAudio).*\b(?:fail|error|panic|timeout)\b|_sep_enabled\s*=\s*0|eosDeviceType\s*=\s*0|fv_unwrap_media_key|apfs_keybag_(?:init|get|unlock_record)|EFFACER_service|t2fixup|T2TahoeFixup|EB\.RH\.LRH|EB\.BST\.FBS\|!\]|Need authenticator|ENEEDAUTH|global payload bytes pointer is NULL|OS\.dmg\.root_hash|authenticate_efi_forwarded_roothash|apfs_find_named_root_snapshot_xid)",
+    r"(panic\(cpu|GPU Reset|GPU Hang|WindowServer.*\b(?:crash|fault|abort|timeout)\b|AMFI.*\b(?:kill|reject|invalid)\b|Code Signature Invalid|IO80211.*\b(?:fail|error|timeout)\b|kdk.*\b(?:fail|error|missing)\b|Sandbox:.*deny|(?:AppleSEP|IOBufferCopyController|AppleUSBiBridge|BridgeAudio).*\b(?:fail|error|panic|timeout)\b|_sep_enabled\s*=\s*0|eosDeviceType\s*=\s*0|fv_unwrap_media_key|apfs_keybag_(?:init|get|unlock_record)|EFFACER_service|t2fixup|T2TahoeFixup|T2WLANHashstore|T2WLANInjector|IOImageLoader.*(?:fail|reject|mismatch|hash|error)|AppleBCMWLANCore.*(?:fail|trap|firmware)|AppleImage4:.*BORD:.*enforcing|down-level safari|libignition:.*graftdmg|ignite\(\)\s+returned\s+80|IOKitWaitQuiet\([^)]*\)|session uid -1|EB\.RH\.LRH|EB\.BST\.FBS\|!\]|Need authenticator|ENEEDAUTH|global payload bytes pointer is NULL|OS\.dmg\.root_hash|authenticate_efi_forwarded_roothash|apfs_find_named_root_snapshot_xid)",
     re.IGNORECASE,
 )
+
+DOWNLEVEL_CRYPTEX_PANIC_RE = re.compile(
+    r"(down-level safari|SafariCryptex.*BORD|AppleImage4:.*BORD:.*enforcing|libignition:.*graftdmg:\s*80|ignite\(\)\s+returned\s+80)",
+    re.IGNORECASE,
+)
+
+USERSPACE_STALL_IOKIT_RE = re.compile(
+    r"IOKitWaitQuiet\([^)]*\)\s*(?:timed out|timeout|returned\s+0x[0-9a-f]+|exceeded)",
+    re.IGNORECASE,
+)
+
+USERSPACE_STALL_SESSION_RE = re.compile(
+    r"(?:AppleKeyStore.*session uid -1|session uid -1)",
+    re.IGNORECASE,
+)
+
+LANGUAGE_CHOOSER_RE = re.compile(r"\bLanguage Chooser\b", re.IGNORECASE)
+
+NVRAM_CLEARED_RE = re.compile(
+    r"(OSInstaller:\s*NVRAM has been cleared|NVRAM has been cleared\s*/\s*failed to save)",
+    re.IGNORECASE,
+)
+
+T2_WIFI_ERROR_RE = re.compile(
+    r"(T2WLANHashstore.*(?:fail|empty|invalid)|IOImageLoader.*(?:fail|reject|mismatch|hash|verify|error)|AppleBCMWLANCore.*(?:fail|trap|firmware.*(?:missing|error|fail)))",
+    re.IGNORECASE,
+)
+
+DROPPED_T2_WIFI_CHIPS = {
+    "MacBookAir8,1": "C-4355__s-C1",
+    "MacBookAir8,2": "C-4355__s-C1",
+    "MacBookAir9,1": "C-4377__s-B3",
+    "MacBookPro15,4": "C-4377__s-B3",
+    "MacBookPro16,3": "C-4377__s-B3",
+}
 
 SEP_SIGNAL_RE = re.compile(
     r"(_sep_enabled\s*=|eosDeviceType\s*=|fv_unwrap_media_key|apfs_keybag_(?:init|get|unlock_record)|EFFACER_service|t2fixup|T2TahoeFixup|apple-coprocessor-version)",
@@ -1143,6 +1178,7 @@ def _summarize_efi(bundle: BundleReader) -> list[dict[str, Any]]:
             )
             proto_overrides = cfg.get("UEFI", {}).get("ProtocolOverrides", {})
             plat_info = cfg.get("PlatformInfo", {})
+            kernel_quirks = cfg.get("Kernel", {}).get("Quirks", {})
             acpis = [
                 a.get("Path", "")
                 for a in cfg.get("ACPI", {}).get("Add", [])
@@ -1179,6 +1215,9 @@ def _summarize_efi(bundle: BundleReader) -> list[dict[str, Any]]:
             entry["igpu_device_properties"] = igpu_devprops
             entry["secure_boot_model"] = security.get("SecureBootModel", "")
             entry["boot_args"] = apple_nvram.get("boot-args", "")
+            entry["boot_args_len"] = len(str(entry["boot_args"] or ""))
+            entry["disable_iomapper"] = bool(kernel_quirks.get("DisableIoMapper", False))
+            entry["disable_iomapper_mapping"] = bool(kernel_quirks.get("DisableIoMapperMapping", False))
             entry["csr_active_config_hex"] = csr_hex
             entry["enabled_kexts"] = kexts
             entry["enabled_kernel_blocks"] = kernel_blocks
@@ -1418,6 +1457,10 @@ def _parse_t2_arv_status(bundle: BundleReader) -> dict[str, Any]:
         "active_preboot_uuid": "",
         "preboot_volumes": {},
         "preboot_manifests": [],
+        "downlevel_cryptexes": [],
+        "wifi_firmware_section_present": False,
+        "wifi_firmware_chips": {},
+        "wifi_loaded_kexts": [],
         "boot_efi_matches": [],
         "offline_target_macos_version": "",
     }
@@ -1480,8 +1523,29 @@ def _parse_t2_arv_status(bundle: BundleReader) -> dict[str, Any]:
         if m_pv:
             info["offline_target_macos_version"] = m_pv.group(1)
 
+    in_downlevel_section = False
+    in_wifi_fw_section = False
     for line in text.splitlines():
         s = line.strip()
+        if s.startswith("==="):
+            in_downlevel_section = "Preboot Down-Level Cryptexes" in s
+            in_wifi_fw_section = "T2 Local Wi-Fi Firmware Staging" in s
+            if in_wifi_fw_section:
+                info["wifi_firmware_section_present"] = True
+            if "IODeviceTree:/efi/platform" in s:
+                info["platform_section_present"] = True
+            continue
+        if in_downlevel_section:
+            if s and s not in ("(none)", "(empty)") and not s.startswith("---"):
+                info["downlevel_cryptexes"].append(s[:160])
+            continue
+        if in_wifi_fw_section:
+            m_chip = re.match(r"^(C-43(?:55|77)__[A-Za-z0-9._-]+):\s*(\d+)\s+file\(s\)$", s)
+            if m_chip:
+                info["wifi_firmware_chips"][m_chip.group(1)] = int(m_chip.group(2))
+            elif any(k in s for k in ("T2TahoeFixup", "T2WLANHashstore", "T2WLANInjector", "AppleBCMWLANCore")):
+                info["wifi_loaded_kexts"].append(s[:160])
+            continue
         if "IODeviceTree:/efi/platform" in s:
             info["platform_section_present"] = True
         elif s.startswith("HardwareModel:"):
@@ -1848,6 +1912,223 @@ def _analyze_t2_arv(
                     )
                     break
 
+    # Scan captured logs, panics, and installer logs for recent T2 Tahoe failure classes
+    downlevel_panic_hits: list[str] = []
+    userspace_iokit_hits: list[str] = []
+    userspace_session_hit = False
+    language_chooser_hit = False
+    nvram_cleared_hits: list[str] = []
+    t2_wifi_errors: list[str] = []
+
+    def _scan_recent_t2_lines(source_name: str, text_blob: str) -> None:
+        nonlocal userspace_session_hit, language_chooser_hit
+        for raw_line in text_blob.splitlines():
+            s = raw_line.strip()
+            if not s:
+                continue
+            if DOWNLEVEL_CRYPTEX_PANIC_RE.search(s) and len(downlevel_panic_hits) < 5:
+                downlevel_panic_hits.append(f"[{source_name}] {s[:180]}")
+            if USERSPACE_STALL_IOKIT_RE.search(s) and len(userspace_iokit_hits) < 5:
+                userspace_iokit_hits.append(f"[{source_name}] {s[:180]}")
+            if USERSPACE_STALL_SESSION_RE.search(s):
+                userspace_session_hit = True
+            if LANGUAGE_CHOOSER_RE.search(s):
+                language_chooser_hit = True
+            if NVRAM_CLEARED_RE.search(s) and len(nvram_cleared_hits) < 3:
+                nvram_cleared_hits.append(f"[{source_name}] {s[:180]}")
+            if T2_WIFI_ERROR_RE.search(s) and len(t2_wifi_errors) < 5:
+                t2_wifi_errors.append(f"[{source_name}] {s[:180]}")
+
+    for src_rel in (
+        "system/t2_boot_signals.txt",
+        "system/dmesg.txt",
+        "logs/unified_filtered/kernel_full_boot.log",
+        "logs/unified_filtered/t2_sep_bridge.log",
+        "logs/unified_filtered/installer_and_msu.log",
+        "installer/recovery_install.log",
+        "logs/var_log/install.log",
+        "offline_target/var_log/install.log",
+    ) + tuple(bundle.list_files("installer/install_data_files/")):
+        src_txt = bundle.read_text(src_rel)
+        if src_txt:
+            _scan_recent_t2_lines(Path(src_rel).name, src_txt)
+    if nvram_panic_info:
+        _scan_recent_t2_lines("aapl,panic-info", nvram_panic_info)
+    for rep in diag_reports:
+        _scan_recent_t2_lines(str(rep.get("file", "panic")), str(rep.get("summary", "")))
+    for sig in signals.get("system_signals", []) + signals.get("installer_signals", []):
+        _scan_recent_t2_lines("signals", sig)
+
+    if downlevel_panic_hits:
+        warnings.append(
+            {
+                "code": "downlevel_safari_cryptex_panic",
+                "severity": "error",
+                "message": (
+                    "Detected down-level Safari Cryptex BORD / ignite() 80 panic "
+                    f"({downlevel_panic_hits[0]}). Update to T2TahoeFixup >= 1.1.9."
+                ),
+            }
+        )
+
+    downlevel_cryptexes = t2_arv.get("downlevel_cryptexes", [])
+    if is_dropped_t2 and downlevel_cryptexes and has_t2tahoefixup:
+        old_dl_ver = next(
+            (v for v in t2tahoefixup_versions if (_parse_semver(v) or (0, 0, 0)) < (1, 1, 9)),
+            None,
+        )
+        if old_dl_ver is not None:
+            ver_label = f"v{old_dl_ver}" if old_dl_ver else "(unknown version)"
+            warnings.append(
+                {
+                    "code": "t2tahoefixup_downlevel_cryptex_risk",
+                    "severity": "warning",
+                    "message": (
+                        f"Preboot has a staged down-level Cryptex ({downlevel_cryptexes[0]}) while "
+                        f"T2TahoeFixup {ver_label} (< 1.1.9) is bundled; next Tahoe boot can hit "
+                        "AppleImage4 BORD / ignite() 80 panic."
+                    ),
+                }
+            )
+
+    if is_any_t2 and (userspace_iokit_hits or (language_chooser_hit and userspace_session_hit)):
+        detail = userspace_iokit_hits[0] if userspace_iokit_hits else "Language Chooser reached with AppleKeyStore session uid -1"
+        warnings.append(
+            {
+                "code": "userspace_iokit_wait_stall",
+                "severity": "warning",
+                "message": (
+                    f"Detected userspace progress-bar stall ({detail}); macOS reached userspace "
+                    "rather than hanging in kernel."
+                ),
+            }
+        )
+
+    if nvram_cleared_hits:
+        warnings.append(
+            {
+                "code": "mid_install_nvram_cleared",
+                "severity": "warning",
+                "message": (
+                    f"Installer log reports NVRAM was cleared mid-install ({nvram_cleared_hits[0]}). "
+                    "Avoid Reset NVRAM between Stage 1 and Stage 2 so csr-active-config and boot-uuid handoff stay intact."
+                ),
+            }
+        )
+
+    is_recovery_env = bool(manifest.get("environment", {}).get("is_recovery"))
+    if config_efis and (is_any_t2 or efi_targets_dropped_t2):
+        for e in config_efis:
+            bargs_str = str(e.get("boot_args", "") or "")
+            bargs_tokens = bargs_str.split()
+            enabled_kexts = e.get("enabled_kexts", [])
+            tag = e["tag"]
+
+            if len(bargs_str) > 255:
+                warnings.append(
+                    {
+                        "code": "t2_efi_boot_args_over_255",
+                        "severity": "info",
+                        "message": (
+                            f"[{tag}] EFI boot-args length is {len(bargs_str)} chars (>255); "
+                            "trailing flags are cut off in panic-screen photos."
+                        ),
+                    }
+                )
+            if (is_tahoe or efi_indicates_tahoe) and str(e.get("secure_boot_model", "") or "") not in ("", "Disabled"):
+                warnings.append(
+                    {
+                        "code": "t2_efi_nonzero_secure_boot_model",
+                        "severity": "error",
+                        "message": (
+                            f"[{tag}] SecureBootModel is '{e.get('secure_boot_model')}' on a T2 Tahoe EFI "
+                            "(expected Disabled)."
+                        ),
+                    }
+                )
+            if e.get("disable_iomapper") or e.get("disable_iomapper_mapping"):
+                iom_flags = ", ".join(
+                    name
+                    for name, val in (
+                        ("DisableIoMapper=True", e.get("disable_iomapper")),
+                        ("DisableIoMapperMapping=True", e.get("disable_iomapper_mapping")),
+                    )
+                    if val
+                )
+                warnings.append(
+                    {
+                        "code": "t2_efi_iomapper_enabled",
+                        "severity": "warning",
+                        "message": f"[{tag}] Enables {iom_flags} on a T2 EFI (both should be False on genuine T2 Macs).",
+                    }
+                )
+            if (is_tahoe or efi_indicates_tahoe) and "AMFIPass.kext" in enabled_kexts:
+                warnings.append(
+                    {
+                        "code": "t2_efi_amfipass_unneeded",
+                        "severity": "info",
+                        "message": (
+                            f"[{tag}] Injects AMFIPass.kext on a T2 Tahoe build; T2 Macs do not use Tahoe root patches "
+                            "and AMFIPass is unnecessary."
+                        ),
+                    }
+                )
+            is_native_smbios = not e.get("platform_update_smbios") or (
+                bool(e.get("smbios_product")) and e.get("smbios_product") == e.get("patcher_model")
+            )
+            if is_native_smbios and "-igfxvesa" not in bargs_tokens and (
+                "WhateverGreen.kext" in enabled_kexts or "igfxonln=1" in bargs_tokens
+            ):
+                warnings.append(
+                    {
+                        "code": "t2_efi_whatevergreen_native_smbios",
+                        "severity": "warning",
+                        "message": (
+                            f"[{tag}] Enables WhateverGreen.kext / igfxonln=1 on an authentic-SMBIOS T2 build "
+                            "(unneeded on native T2 drivers and linked to TB3 dock freezes on MacBookPro15,1)."
+                        ),
+                    }
+                )
+            if (
+                not is_recovery_env
+                and is_tahoe
+                and (host_major is not None and host_major >= 26 or xnu_major is not None and xnu_major >= 25)
+                and ("-igfxvesa" in bargs_tokens or "-wegoff" in bargs_tokens)
+            ):
+                warnings.append(
+                    {
+                        "code": "t2_efi_workaround_leftover",
+                        "severity": "warning",
+                        "message": (
+                            f"[{tag}] Installer workaround graphics flag (-igfxvesa / -wegoff) is still active "
+                            "on a booted Tahoe desktop; uncheck T2 Installer Workaround and rebuild OpenCore."
+                        ),
+                    }
+                )
+
+    expected_wifi_chip = DROPPED_T2_WIFI_CHIPS.get(model, "")
+    wifi_chips = t2_arv.get("wifi_firmware_chips", {})
+    if expected_wifi_chip and is_tahoe:
+        if t2_arv.get("wifi_firmware_section_present") and wifi_chips.get(expected_wifi_chip, 0) == 0:
+            warnings.append(
+                {
+                    "code": "t2_wifi_firmware_missing",
+                    "severity": "warning",
+                    "message": (
+                        f"Dropped T2 Wi-Fi model {model} on Tahoe is missing staged firmware under "
+                        f"/usr/local/share/firmware/wifi/{expected_wifi_chip}."
+                    ),
+                }
+            )
+        if t2_wifi_errors:
+            warnings.append(
+                {
+                    "code": "t2_wifi_hashstore_error",
+                    "severity": "warning",
+                    "message": f"T2 Wi-Fi / IOImageLoader verification error detected ({t2_wifi_errors[0]}).",
+                }
+            )
+
     return {
         "present": bool(t2_arv.get("present") or is_any_t2 or efi_targets_dropped_t2 or arv_signals or sep_signals or warnings),
         "is_any_t2": is_any_t2,
@@ -1864,6 +2145,9 @@ def _analyze_t2_arv(
         "active_preboot_uuid": active_pb_uuid,
         "preboot_volumes": preboot_volumes,
         "preboot_manifests": preboot_manifests,
+        "downlevel_cryptexes": downlevel_cryptexes,
+        "wifi_firmware_chips": wifi_chips,
+        "wifi_loaded_kexts": t2_arv.get("wifi_loaded_kexts", []),
         "boot_efi_matches": t2_arv.get("boot_efi_matches", []),
         "has_x86legacyap_booter_patch": has_patch,
         "has_t2tahoefixup_kext": has_t2tahoefixup,
@@ -2379,6 +2663,13 @@ def render_text_report(report: dict[str, Any]) -> str:
             lines.append(f"  iBridge Firmware: {t2['bridge_os_version']}")
         if t2.get("apple_coprocessor_version"):
             lines.append(f"  Coprocessor: {t2['apple_coprocessor_version']}")
+        if t2.get("downlevel_cryptexes"):
+            lines.append(f"  Down-Level Cryptexes ({len(t2['downlevel_cryptexes'])}): {', '.join(t2['downlevel_cryptexes'][:5])}")
+        if t2.get("wifi_firmware_chips"):
+            chip_desc = ", ".join(f"{k}={v} files" for k, v in sorted(t2["wifi_firmware_chips"].items()))
+            lines.append(f"  T2 Wi-Fi Firmware: {chip_desc}")
+        if t2.get("wifi_loaded_kexts"):
+            lines.append(f"  T2 Wi-Fi Kexts Loaded: {len(t2['wifi_loaded_kexts'])}")
         pb_vols = t2.get("preboot_volumes", {})
         if pb_vols:
             for pb_id, pb_info in pb_vols.items():
