@@ -1382,6 +1382,69 @@ package_archives
         codes_weg = {w["code"] for w in json.loads(res_weg.stdout)["t2_arv"]["warnings"]}
         self.assertIn("t2_efi_whatevergreen_native_smbios", codes_weg)
 
+    def test_collector_plist_spaces_pci_ssid_and_username_redaction(self) -> None:
+        src_lines = COLLECTOR.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(src_lines[-1].strip(), 'main "$@"')
+        lib_script = self.tmp / "collector_lib_redact.zsh"
+        lib_script.write_text("\n".join(src_lines[:-1]) + "\n", encoding="utf-8")
+
+        plist_path = self.tmp / "OpenCore-Legacy-Patcher.plist"
+        plist_path.write_bytes(
+            plistlib.dumps(
+                {
+                    "OpenCore Legacy Patcher": "v3.0.0",
+                    "Time Patched": "December 08, 2026 @ 21:37:09",
+                }
+            )
+        )
+        run_plist = subprocess.run(
+            [
+                "/bin/zsh",
+                "-c",
+                f'source "{lib_script}" && '
+                f'v="$(plist_read_key "{plist_path}" "OpenCore Legacy Patcher")" && '
+                f't="$(plist_read_key "{plist_path}" "Time Patched")" && '
+                f'print -r -- "$v|$t"',
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(run_plist.returncode, 0, msg=run_plist.stderr)
+        self.assertEqual(run_plist.stdout.strip(), "v3.0.0|December 08, 2026 @ 21:37:09")
+
+        sample = "\n".join(
+            [
+                " PCIe Device: [6:0:0], DID=0x679e, RID=0x0, SSID=0x125",
+                "WiFi join SSID=MyHomeNetwork, BSSID=aa:bb:cc:dd:ee:ff",
+                "cfprefsd: rejecting read of { com.apple.triald, aliceuser, kCFPreferencesAnyHost, /Users/aliceuser/Library/Preferences/com.apple.triald.plist, managed: 0 }",
+                "-rw-r--r--@   1 aliceuser  staff  1060 Nov 14 22:09 com.example.agent.plist",
+                "-rw-r--r--    1 root       wheel  512 Nov 14 22:09 com.apple.system.plist",
+            ]
+        ) + "\n"
+        run_red = subprocess.run(
+            [
+                "/bin/zsh",
+                "-c",
+                f'source "{lib_script}" && REAL_USER="aliceuser" LOCAL_HOST="TestMac" REDACT_IDENTIFIERS=0 sanitize_text',
+            ],
+            input=sample,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(run_red.returncode, 0, msg=run_red.stderr)
+        out_lines = run_red.stdout.splitlines()
+        self.assertIn("SSID=0x125", out_lines[0])
+        self.assertNotIn("[REDACTED_WIFI]", out_lines[0])
+        self.assertNotIn("MyHomeNetwork", out_lines[1])
+        self.assertIn("[REDACTED_WIFI]", out_lines[1])
+        self.assertNotIn("aliceuser", out_lines[2])
+        self.assertIn(", [REDACTED], kCFPreferencesAnyHost,", out_lines[2])
+        self.assertNotIn("aliceuser", out_lines[3])
+        self.assertIn("[REDACTED]", out_lines[3])
+        self.assertIn("root", out_lines[4])
+
 
 if __name__ == "__main__":
     unittest.main()

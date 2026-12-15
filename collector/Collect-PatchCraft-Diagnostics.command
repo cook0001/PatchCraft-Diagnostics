@@ -12,7 +12,7 @@
 emulate -L zsh
 setopt NULL_GLOB
 
-SCRIPT_VERSION="1.3.1"
+SCRIPT_VERSION="1.3.2"
 SCRIPT_PATH="${0:A}"
 SCRIPT_DIR="${SCRIPT_PATH:h}"
 
@@ -248,7 +248,8 @@ plist_read_key() {
     local plist_path="$1"
     local key_path="$2"
     [[ -f "$plist_path" ]] || return 1
-    /usr/libexec/PlistBuddy -c "Print :${key_path}" "$plist_path" 2>/dev/null
+    local escaped_key="${key_path// /\\ }"
+    /usr/libexec/PlistBuddy -c "Print :${escaped_key}" "$plist_path" 2>/dev/null
 }
 
 # Single-pass BSD awk redactor compatible with macOS 10.13-26 (avoids {m,n} interval quantifiers).
@@ -377,9 +378,12 @@ sanitize_text() {
         }
 
         # Wi-Fi SSID / BSSID / Passphrase key-value patterns in logs
+        # Preserve PCI Subsystem IDs (e.g. "PCIe Device: [6:0:0], DID=0x679e, RID=0x0, SSID=0x125").
         if (index(line, "SSID") > 0 || index(line, "Passphrase") > 0 || index(line, "passphrase") > 0 || index(line, "psk") > 0) {
             if (line ~ /(SSID|BSSID|Passphrase|passphrase|psk)[[:space:]]*[:=]/) {
-                gsub(/([Bb]?SSID)[[:space:]]*[:=][[:space:]]*[^,;)\]}]+/, "[REDACTED_WIFI]", line)
+                if (!(line ~ /(PCIe Device|DID=0x|VID=0x|RID=0x)/ && line !~ /BSSID/ && line ~ /SSID[[:space:]]*=[[:space:]]*0x[0-9A-Fa-f]+/)) {
+                    gsub(/([Bb]?SSID)[[:space:]]*[:=][[:space:]]*[^,;)\]}]+/, "[REDACTED_WIFI]", line)
+                }
                 gsub(/([Pp]assphrase|psk)[[:space:]]*[:=][[:space:]]*[^,;)\]}]+/, "[REDACTED_SECRET]", line)
             }
         }
@@ -410,9 +414,18 @@ sanitize_text() {
             line = replace_fixed(line, lhost, "[REDACTED_HOST]")
         }
 
-        # Explicit user= / User: fields matching invoking non-root username
+        # Explicit user= / User: fields, cfprefsd tuples, and ls -la owner columns matching invoking non-root username
         if (length(ruser) >= 3 && ruser != "root" && ruser != "Shared" && index(line, ruser) > 0) {
             gsub("([Uu]sername|[Uu]ser|[Aa]ccount)[[:space:]]*[:=][[:space:]]*" ruser "([^A-Za-z0-9_-]|$)", "User: [REDACTED] ", line)
+            if (index(line, "kCFPreferences") > 0) {
+                line = replace_fixed(line, ", " ruser ", kCFPreferences", ", [REDACTED], kCFPreferences")
+            }
+            if (match(line, /^[-dlcbps][-rwxstST]+[@+]?[[:space:]]+[0-9]+[[:space:]]+/)) {
+                rest = substr(line, RLENGTH + 1)
+                if (substr(rest, 1, length(ruser)) == ruser && substr(rest, length(ruser) + 1, 1) ~ /[[:space:]]/) {
+                    line = substr(line, 1, RLENGTH) "[REDACTED]" substr(rest, length(ruser) + 1)
+                }
+            }
         }
 
         print line
@@ -1993,7 +2006,11 @@ collect_system_state() {
         /usr/bin/pmset -g 2>&1 || true
         print -r -- ""
         print -r -- "=== Power Assertions ==="
-        /usr/bin/pmset -g assertions 2>&1 || true
+        if [[ -x /usr/bin/iconv ]]; then
+            /usr/bin/pmset -g assertions 2>&1 | /usr/bin/iconv -c -f UTF-8 -t UTF-8 || true
+        else
+            /usr/bin/pmset -g assertions 2>&1 || true
+        fi
     } | sanitize_text > "$STAGE_DIR/system/os_and_security.txt"
 
     /usr/sbin/nvram -p 2>&1 | sanitize_text > "$STAGE_DIR/system/nvram.txt" || true

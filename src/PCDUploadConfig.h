@@ -3,7 +3,7 @@
 static NSString * const kPCDDefaultUploadEndpoint = @"https://logs.patchcraft.dev";
 static NSString * const kPCDDefaultRecipientKeyID = @"pc-log-2026-01";
 static NSString * const kPCDUploadClientName = @"patchcraft-diagnostics-app";
-static NSString * const kPCDUploadClientVersion = @"1.3.1";
+static NSString * const kPCDUploadClientVersion = @"1.3.2";
 
 static NSString * const kPCDUploadEnvEndpoint = @"PATCHCRAFT_UPLOAD_ENDPOINT";
 static NSString * const kPCDUploadEnvPubKeyPath = @"PATCHCRAFT_UPLOAD_PUBKEY";
