@@ -94,6 +94,10 @@ make app
 make test
 ```
 
+## Support
+
+Optional support is welcome via [GitHub Sponsors](https://github.com/sponsors/cook0001) or [Ko-fi](https://ko-fi.com/patchcraft).
+
 ## License
 
 PatchCraft Diagnostics is licensed under the BSD 3-Clause License (see `LICENSE`).
