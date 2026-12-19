@@ -1,0 +1,11 @@
+# Require maintainer review for agent policy files, collector, ObjC app, keys, triage CLI, scripts, and CI.
+/AGENTS.md @cook0001
+/CLAUDE.md @cook0001
+/.github/ @cook0001
+/Makefile @cook0001
+/src/ @cook0001
+/collector/ @cook0001
+/tools/ @cook0001
+/resources/ @cook0001
+/scripts/ @cook0001
+/tests/ @cook0001
