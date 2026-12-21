@@ -36,7 +36,7 @@
 
 @property (nonatomic, strong) NSTextField *statusLabel;
 @property (nonatomic, strong) NSProgressIndicator *progressBar;
-@property (nonatomic, strong) NSButton *copySummaryButton;
+@property (nonatomic, strong) NSButton *jsonCopyButton;
 @property (nonatomic, strong) NSButton *saveAsButton;
 @property (nonatomic, strong) NSButton *submitButton;
 @property (nonatomic, strong) NSButton *closeButton;
@@ -214,8 +214,8 @@
     self.progressBar.doubleValue = 0.0;
     self.progressBar.translatesAutoresizingMaskIntoConstraints = NO;
 
-    self.copySummaryButton = [NSButton buttonWithTitle:@"Copy JSON" target:self action:@selector(onCopyJSON:)];
-    self.copySummaryButton.translatesAutoresizingMaskIntoConstraints = NO;
+    self.jsonCopyButton = [NSButton buttonWithTitle:@"Copy JSON" target:self action:@selector(onCopyJSON:)];
+    self.jsonCopyButton.translatesAutoresizingMaskIntoConstraints = NO;
     self.saveAsButton = [NSButton buttonWithTitle:@"Save As..." target:self action:@selector(onSaveAs:)];
     self.saveAsButton.translatesAutoresizingMaskIntoConstraints = NO;
     self.submitButton = [NSButton buttonWithTitle:@"Submit Encrypted Summary" target:self action:@selector(onSubmitSummary:)];
@@ -230,7 +230,7 @@
         self.summaryLabel, scrollView,
         self.weeklyScheduleCheckbox, self.openAuditsFolderButton,
         uploadBox, self.statusLabel, self.progressBar,
-        self.copySummaryButton, self.saveAsButton, self.submitButton, self.closeButton,
+        self.jsonCopyButton, self.saveAsButton, self.submitButton, self.closeButton,
     ]) {
         [content addSubview:v];
     }
@@ -295,17 +295,17 @@
         [self.progressBar.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:pad],
         [self.progressBar.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-pad],
 
-        [self.copySummaryButton.topAnchor constraintEqualToAnchor:self.progressBar.bottomAnchor constant:12],
-        [self.copySummaryButton.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:pad],
-        [self.copySummaryButton.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-pad],
+        [self.jsonCopyButton.topAnchor constraintEqualToAnchor:self.progressBar.bottomAnchor constant:12],
+        [self.jsonCopyButton.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:pad],
+        [self.jsonCopyButton.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-pad],
 
-        [self.saveAsButton.centerYAnchor constraintEqualToAnchor:self.copySummaryButton.centerYAnchor],
-        [self.saveAsButton.leadingAnchor constraintEqualToAnchor:self.copySummaryButton.trailingAnchor constant:8],
+        [self.saveAsButton.centerYAnchor constraintEqualToAnchor:self.jsonCopyButton.centerYAnchor],
+        [self.saveAsButton.leadingAnchor constraintEqualToAnchor:self.jsonCopyButton.trailingAnchor constant:8],
 
-        [self.closeButton.centerYAnchor constraintEqualToAnchor:self.copySummaryButton.centerYAnchor],
+        [self.closeButton.centerYAnchor constraintEqualToAnchor:self.jsonCopyButton.centerYAnchor],
         [self.closeButton.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-pad],
 
-        [self.submitButton.centerYAnchor constraintEqualToAnchor:self.copySummaryButton.centerYAnchor],
+        [self.submitButton.centerYAnchor constraintEqualToAnchor:self.jsonCopyButton.centerYAnchor],
         [self.submitButton.trailingAnchor constraintEqualToAnchor:self.closeButton.leadingAnchor constant:-8],
     ]];
 }
@@ -354,7 +354,7 @@
     self.windowPopup.enabled = !working;
     self.runAuditButton.enabled = !working;
     self.weeklyScheduleCheckbox.enabled = !working;
-    self.copySummaryButton.enabled = (!working && hasAudit);
+    self.jsonCopyButton.enabled = (!working && hasAudit);
     self.saveAsButton.enabled = (!working && hasAudit);
     self.signInButton.enabled = (!working && !self.isPollingAuth && self.uploadClient != nil && serverAllows);
     self.submitButton.enabled = (!working && hasAudit && signedIn && serverAllows && self.configErrorMessage.length == 0);
