@@ -121,6 +121,7 @@ SRCS=(
   "$REPO_DIR/src/PCDEnvelopeEncryptor.m"
   "$REPO_DIR/src/PCDUploadClient.m"
   "$REPO_DIR/src/PCDSendLogsSheetController.m"
+  "$REPO_DIR/src/PCDHealthAuditSheetController.m"
   "$REPO_DIR/src/PCDMainWindowController.m"
 )
 

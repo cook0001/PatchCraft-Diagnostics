@@ -200,6 +200,21 @@ PCENC_VERSION = 1
 PCENC_CIPHER_SUITE = 1
 PCENC_KEY_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 PCENC_HMAC_LEN = 32
+HEALTH_AUDIT_SCHEMA = "patchcraft.health_audit.v1"
+HEALTH_AUDIT_CONTENT_TYPE = "application/vnd.patchcraft.health-audit+json"
+HEALTH_AUDIT_ALLOWED_TOP_KEYS = {
+    "schema",
+    "generated_at",
+    "collector_version",
+    "window",
+    "window_hours",
+    "host",
+    "patcher",
+    "summary",
+    "top_log_signatures",
+    "crashes",
+    "sandbox_denials",
+}
 PCENC_IV_LEN = 16
 PCENC_STREAM_CHUNK = 65536
 DEFAULT_KEY_DIR = Path.home() / ".config" / "patchcraft" / "log-keys"
@@ -536,7 +551,12 @@ def decrypt_pcenc_file(
                     proc.stdin.close()
                 except OSError:
                     pass
-            stderr_bytes = proc.stderr.read() if proc.stderr is not None else b""
+            stderr_bytes = b""
+            if proc.stderr is not None:
+                try:
+                    stderr_bytes = proc.stderr.read()
+                finally:
+                    proc.stderr.close()
             rc = proc.wait()
             if rc != 0 or not tmp_out.is_file():
                 detail = stderr_bytes.decode("utf-8", errors="replace").strip()
@@ -2724,6 +2744,335 @@ def render_text_report(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _walk_json_strings(obj: Any, path: str = "") -> Iterator[tuple[str, str]]:
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            child = f"{path}.{k}" if path else str(k)
+            yield from _walk_json_strings(v, child)
+    elif isinstance(obj, list):
+        for idx, item in enumerate(obj):
+            yield from _walk_json_strings(item, f"{path}[{idx}]")
+    elif isinstance(obj, str):
+        yield path, obj
+
+
+def audit_health_audit_privacy(doc: dict[str, Any]) -> list[dict[str, str]]:
+    """Verify a patchcraft.health_audit.v1 document has only allowlisted keys and zero PII leaks."""
+    findings: list[dict[str, str]] = []
+    if not isinstance(doc, dict):
+        return [{"rule": "schema", "field": "$", "detail": "Health audit root must be a JSON object"}]
+
+    if doc.get("schema") != HEALTH_AUDIT_SCHEMA:
+        findings.append({"rule": "schema", "field": "schema", "detail": f"Unexpected schema {doc.get('schema')!r}"})
+
+    extra_keys = sorted(set(doc.keys()) - HEALTH_AUDIT_ALLOWED_TOP_KEYS)
+    for k in extra_keys:
+        findings.append({"rule": "unexpected_key", "field": k, "detail": f"Unallowlisted top-level key {k!r}"})
+
+    user_path_re = re.compile(r"/Users/([^/\s\"']+)")
+    email_re = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+    ipv4_re = re.compile(r"(?<![0-9.])(?:\d{1,3}\.){3}\d{1,3}(?![0-9.])")
+    mac_re = re.compile(r"\b(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\b")
+    uuid_re = re.compile(r"\b[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\b")
+
+    for field_path, val in _walk_json_strings(doc):
+        if field_path == "host.board_id" or field_path.endswith(".template_sha256"):
+            continue
+        for m in user_path_re.finditer(val):
+            uname = m.group(1)
+            if uname not in ("<USER>", "Shared", "[REDACTED]", "Deleted"):
+                findings.append({"rule": "user_path", "field": field_path, "detail": f"Unredacted /Users path segment {uname!r}"})
+        if email_re.search(val):
+            findings.append({"rule": "email", "field": field_path, "detail": "Email address detected"})
+        if ipv4_re.search(val):
+            findings.append({"rule": "ipv4", "field": field_path, "detail": "IPv4 address detected"})
+        if mac_re.search(val):
+            findings.append({"rule": "mac_address", "field": field_path, "detail": "MAC address detected"})
+        if uuid_re.search(val):
+            findings.append({"rule": "uuid", "field": field_path, "detail": "UUID detected"})
+
+    return findings
+
+
+def load_health_audit_file(
+    path: Path,
+    *,
+    private_key: Optional[Path] = None,
+    key_dir: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Load a plaintext .json or encrypted .pcenc health audit file."""
+    temp_dir: Optional[Path] = None
+    try:
+        if is_pcenc_file(path):
+            dec_path, temp_dir, meta = decrypt_pcenc_file(
+                path,
+                private_key=private_key,
+                key_dir=key_dir,
+            )
+            ct = meta.get("content_type", "")
+            if ct != HEALTH_AUDIT_CONTENT_TYPE:
+                raise ValueError(f"{path.name}: expected content_type {HEALTH_AUDIT_CONTENT_TYPE!r}, got {ct!r}")
+            raw_text = dec_path.read_text(encoding="utf-8")
+        else:
+            raw_text = path.read_text(encoding="utf-8")
+    finally:
+        if temp_dir is not None:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    doc = json.loads(raw_text)
+    if not isinstance(doc, dict) or doc.get("schema") != HEALTH_AUDIT_SCHEMA:
+        raise ValueError(f"{path.name}: not a {HEALTH_AUDIT_SCHEMA} document")
+    return doc
+
+
+def collect_health_audit_paths(inputs: list[Path]) -> list[Path]:
+    found: list[Path] = []
+    for p in inputs:
+        if p.is_symlink():
+            continue
+        if p.is_file():
+            found.append(p)
+        elif p.is_dir():
+            for child in sorted(p.rglob("*")):
+                if child.is_symlink() or not child.is_file():
+                    continue
+                low = child.name.lower()
+                if low.endswith(".json") or low.endswith(".pcenc"):
+                    found.append(child)
+    return found
+
+
+def aggregate_health_audits(reports: list[dict[str, Any]]) -> dict[str, Any]:
+    """Aggregate multiple patchcraft.health_audit.v1 reports into a fleet anomaly ranking."""
+    by_model: dict[str, int] = {}
+    by_macos: dict[str, int] = {}
+    by_patcher: dict[str, int] = {}
+    privacy_findings: list[dict[str, str]] = []
+
+    sig_buckets: dict[tuple[str, str, str, str, str, str], dict[str, Any]] = {}
+    crash_buckets: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+    sbx_buckets: dict[tuple[str, str, str], dict[str, Any]] = {}
+
+    for idx, doc in enumerate(reports):
+        for pf in audit_health_audit_privacy(doc):
+            privacy_findings.append({"report_index": str(idx), **pf})
+
+        host = doc.get("host") or {}
+        patcher = doc.get("patcher") or {}
+        model_id = str(host.get("smbios_model") or "Unknown")
+        macos_ver = str(host.get("macos_version") or "Unknown")
+        macos_build = str(host.get("macos_build") or "Unknown")
+        macos_key = f"{macos_ver} ({macos_build})"
+        patcher_name = str(patcher.get("name") or "none")
+        patcher_ver = str(patcher.get("version") or "")
+        patcher_key = f"{patcher_name} {patcher_ver}".strip()
+
+        by_model[model_id] = by_model.get(model_id, 0) + 1
+        by_macos[macos_key] = by_macos.get(macos_key, 0) + 1
+        by_patcher[patcher_key] = by_patcher.get(patcher_key, 0) + 1
+
+        seen_sig_keys: set[tuple[str, str, str, str, str, str]] = set()
+        for entry in doc.get("top_log_signatures") or []:
+            if not isinstance(entry, dict):
+                continue
+            level = str(entry.get("level") or "")
+            proc = str(entry.get("process") or "")
+            sender = str(entry.get("sender") or "")
+            subsystem = str(entry.get("subsystem") or "")
+            tmpl = str(entry.get("template") or "")
+            sha = str(entry.get("template_sha256") or "")
+            count = int(entry.get("count") or 0)
+            rate = float(entry.get("rate_per_hour") or 0.0)
+            key = (level, proc, sender, subsystem, sha, tmpl)
+            b = sig_buckets.setdefault(
+                key,
+                {
+                    "level": level,
+                    "process": proc,
+                    "sender": sender,
+                    "subsystem": subsystem,
+                    "template": tmpl,
+                    "template_sha256": sha,
+                    "host_count": 0,
+                    "total_count": 0,
+                    "rates": [],
+                    "models": set(),
+                    "macos_builds": set(),
+                },
+            )
+            if key not in seen_sig_keys:
+                b["host_count"] += 1
+                seen_sig_keys.add(key)
+            b["total_count"] += count
+            b["rates"].append(rate)
+            b["models"].add(model_id)
+            b["macos_builds"].add(macos_build)
+
+        seen_crash_keys: set[tuple[str, str, str, str]] = set()
+        for entry in doc.get("crashes") or []:
+            if not isinstance(entry, dict):
+                continue
+            ckey = (
+                str(entry.get("kind") or "crash"),
+                str(entry.get("process") or "unknown"),
+                str(entry.get("exception") or "unknown"),
+                str(entry.get("faulting_module") or "unknown"),
+            )
+            cb = crash_buckets.setdefault(
+                ckey,
+                {
+                    "kind": ckey[0],
+                    "process": ckey[1],
+                    "exception": ckey[2],
+                    "faulting_module": ckey[3],
+                    "host_count": 0,
+                    "total_count": 0,
+                    "models": set(),
+                },
+            )
+            if ckey not in seen_crash_keys:
+                cb["host_count"] += 1
+                seen_crash_keys.add(ckey)
+            cb["total_count"] += int(entry.get("count") or 0)
+            cb["models"].add(model_id)
+
+        seen_sbx_keys: set[tuple[str, str, str]] = set()
+        for entry in doc.get("sandbox_denials") or []:
+            if not isinstance(entry, dict):
+                continue
+            skey = (
+                str(entry.get("process") or "unknown"),
+                str(entry.get("operation") or "unknown"),
+                str(entry.get("target_class") or "<OTHER>"),
+            )
+            sb = sbx_buckets.setdefault(
+                skey,
+                {
+                    "process": skey[0],
+                    "operation": skey[1],
+                    "target_class": skey[2],
+                    "host_count": 0,
+                    "total_count": 0,
+                    "models": set(),
+                },
+            )
+            if skey not in seen_sbx_keys:
+                sb["host_count"] += 1
+                seen_sbx_keys.add(skey)
+            sb["total_count"] += int(entry.get("count") or 0)
+            sb["models"].add(model_id)
+
+    top_sigs = []
+    for b in sig_buckets.values():
+        rates = sorted(b["rates"])
+        mid = len(rates) // 2
+        med = rates[mid] if len(rates) % 2 == 1 else (rates[mid - 1] + rates[mid]) / 2.0
+        top_sigs.append(
+            {
+                "level": b["level"],
+                "process": b["process"],
+                "sender": b["sender"],
+                "subsystem": b["subsystem"],
+                "template": b["template"],
+                "template_sha256": b["template_sha256"],
+                "host_count": b["host_count"],
+                "total_count": b["total_count"],
+                "median_rate_per_hour": round(med, 1),
+                "max_rate_per_hour": round(rates[-1], 1),
+                "models": sorted(b["models"]),
+                "macos_builds": sorted(b["macos_builds"]),
+            }
+        )
+    top_sigs.sort(key=lambda x: (-x["host_count"], -x["total_count"], x["template"]))
+
+    top_crashes = [
+        {
+            "kind": c["kind"],
+            "process": c["process"],
+            "exception": c["exception"],
+            "faulting_module": c["faulting_module"],
+            "host_count": c["host_count"],
+            "total_count": c["total_count"],
+            "models": sorted(c["models"]),
+        }
+        for c in crash_buckets.values()
+    ]
+    top_crashes.sort(key=lambda x: (-x["host_count"], -x["total_count"], x["process"]))
+
+    top_sbx = [
+        {
+            "process": s["process"],
+            "operation": s["operation"],
+            "target_class": s["target_class"],
+            "host_count": s["host_count"],
+            "total_count": s["total_count"],
+            "models": sorted(s["models"]),
+        }
+        for s in sbx_buckets.values()
+    ]
+    top_sbx.sort(key=lambda x: (-x["host_count"], -x["total_count"], x["process"]))
+
+    return {
+        "schema": "patchcraft.health_aggregate.v1",
+        "report_count": len(reports),
+        "privacy_findings_total": len(privacy_findings),
+        "privacy_findings": privacy_findings,
+        "by_model": dict(sorted(by_model.items(), key=lambda kv: (-kv[1], kv[0]))),
+        "by_macos": dict(sorted(by_macos.items(), key=lambda kv: (-kv[1], kv[0]))),
+        "by_patcher": dict(sorted(by_patcher.items(), key=lambda kv: (-kv[1], kv[0]))),
+        "top_log_signatures": top_sigs[:50],
+        "top_crashes": top_crashes[:30],
+        "top_sandbox_denials": top_sbx[:30],
+    }
+
+
+def render_health_aggregate_text(agg: dict[str, Any]) -> str:
+    lines = [
+        f"PatchCraft Health Audit Fleet Summary ({agg['report_count']} report(s))",
+        f"Privacy audit findings: {agg['privacy_findings_total']}",
+        "",
+        "Models:",
+    ]
+    for m, c in agg["by_model"].items():
+        lines.append(f"  - {m}: {c}")
+    lines.append("")
+    lines.append("macOS Versions:")
+    for os_k, c in agg["by_macos"].items():
+        lines.append(f"  - {os_k}: {c}")
+    lines.append("")
+    lines.append("Top Repeating Fault/Error Signatures:")
+    if agg["top_log_signatures"]:
+        for s in agg["top_log_signatures"][:15]:
+            src = f"{s['process']}({s['sender']})" if s["sender"] else s["process"]
+            lines.append(
+                f"  - [{s['level']}] {src}: {s['total_count']} hits across {s['host_count']} host(s) "
+                f"(max {s['max_rate_per_hour']}/hr, models={','.join(s['models'])}) :: {s['template']}"
+            )
+    else:
+        lines.append("  (none)")
+    lines.append("")
+    lines.append("Top Crashes / Panics (7d):")
+    if agg["top_crashes"]:
+        for cr in agg["top_crashes"][:15]:
+            lines.append(
+                f"  - [{cr['kind']}] {cr['process']} | {cr['exception']} | {cr['faulting_module']} "
+                f"({cr['total_count']} hits across {cr['host_count']} host(s), models={','.join(cr['models'])})"
+            )
+    else:
+        lines.append("  (none)")
+    lines.append("")
+    lines.append("Top Sandbox Denials:")
+    if agg["top_sandbox_denials"]:
+        for sb in agg["top_sandbox_denials"][:15]:
+            lines.append(
+                f"  - {sb['process']} deny {sb['operation']} {sb['target_class']} "
+                f"({sb['total_count']} hits across {sb['host_count']} host(s), models={','.join(sb['models'])})"
+            )
+    else:
+        lines.append("  (none)")
+    return "\n".join(lines)
+
+
 def grep_bundle(bundle: BundleReader, pattern_str: str, ignore_case: bool, max_matches: int) -> list[str]:
     flags = re.IGNORECASE if ignore_case else 0
     pattern = re.compile(pattern_str, flags)
@@ -2800,8 +3149,40 @@ def main(argv: Optional[list[str]] = None) -> int:
         action="store_true",
         help="With --check-redaction, also flag hardware serials/MLB/UUID/ROM/ApECID even if manifest reports identifiers_redacted=false.",
     )
+    parser.add_argument(
+        "--aggregate-health",
+        action="store_true",
+        help="Aggregate one or more patchcraft.health_audit.v1 .json/.pcenc files (or directories) into a fleet anomaly report.",
+    )
 
     args = parser.parse_args(argv)
+
+    if args.aggregate_health:
+        health_paths = collect_health_audit_paths([Path(p) for p in args.paths])
+        if not health_paths:
+            print("Error: no health audit .json or .pcenc files found in given path(s).", file=sys.stderr)
+            return 2
+        reports: list[dict[str, Any]] = []
+        for hp in health_paths:
+            try:
+                reports.append(
+                    load_health_audit_file(
+                        hp,
+                        private_key=Path(args.private_key) if args.private_key else None,
+                        key_dir=Path(args.key_dir) if args.key_dir else None,
+                    )
+                )
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                print(f"Error loading {hp}: {exc}", file=sys.stderr)
+                return 2
+        agg = aggregate_health_audits(reports)
+        if args.json:
+            print(json.dumps(agg, indent=2))
+        else:
+            print(render_health_aggregate_text(agg))
+        if args.check_redaction and agg["privacy_findings_total"] > 0:
+            return 1
+        return 0
 
     try:
         reader = BundleReader(

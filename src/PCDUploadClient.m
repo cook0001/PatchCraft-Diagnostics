@@ -134,6 +134,28 @@ static BOOL pcdJSONBoolField(NSDictionary *dict, NSString *key, BOOL defVal) {
     return target;
 }
 
++ (PCDUploadTarget *)healthAuditTarget {
+    PCDUploadTarget *target = [[PCDUploadTarget alloc] init];
+    target.type = PCDUploadTargetTypeHealthAudit;
+    target.repo = @"";
+    target.issueNumber = 0;
+    target.uploadCode = @"";
+    return target;
+}
+
++ (nullable PCDUploadTarget *)healthAuditTargetWithRepo:(nullable NSString *)repo error:(NSError **)error {
+    NSString *clean = pcdTrimmedString(repo ?: @"");
+    if (clean.length > 0 && ![self isValidRepoSlug:clean]) {
+        if (error) {
+            *error = pcdUploadError(109, @"Invalid optional repository slug for health audit.");
+        }
+        return nil;
+    }
+    PCDUploadTarget *target = [self healthAuditTarget];
+    target.repo = clean;
+    return target;
+}
+
 + (nullable PCDUploadTarget *)parseGitHubIssueInput:(NSString *)input error:(NSError **)error {
     NSString *trimmed = pcdTrimmedString(input);
     if (trimmed.length == 0) {
@@ -215,6 +237,15 @@ static BOOL pcdJSONBoolField(NSDictionary *dict, NSString *key, BOOL defVal) {
         return nil;
     }
     NSString *action = comps.host.lowercaseString ?: @"";
+    if ([action isEqualToString:kPCDDeepLinkHostHealthAudit]) {
+        NSString *repoParam = nil;
+        for (NSURLQueryItem *item in comps.queryItems) {
+            if ([item.name.lowercaseString isEqualToString:@"repo"] && item.value.length > 0) {
+                repoParam = item.value;
+            }
+        }
+        return [self healthAuditTargetWithRepo:repoParam error:error];
+    }
     if (![action isEqualToString:kPCDDeepLinkHostSendLogs]) {
         if (error) {
             *error = pcdUploadError(112, [NSString stringWithFormat:@"Unsupported deep-link action: %@", action]);
@@ -699,6 +730,21 @@ static BOOL pcdJSONBoolField(NSDictionary *dict, NSString *key, BOOL defVal) {
             }
         }
         info.repos = repos;
+
+        id rawHealth = json[@"health_audit"];
+        if ([rawHealth isKindOfClass:[NSDictionary class]]) {
+            NSDictionary *hd = (NSDictionary *)rawHealth;
+            info.healthAuditEnabled = pcdJSONBoolField(hd, @"enabled", YES);
+            long long hMax = pcdJSONLongField(hd, @"max_bytes", (long long)kPCDDefaultHealthAuditMaxBytes);
+            info.healthAuditMaxBytes = hMax > 0 ? (unsigned long long)hMax : kPCDDefaultHealthAuditMaxBytes;
+            info.healthAuditWeeklyUploads = (NSInteger)pcdJSONLongField(hd, @"weekly_uploads", kPCDDefaultHealthAuditWeeklyUploads);
+            info.healthAuditRetentionDays = (NSInteger)pcdJSONLongField(hd, @"retention_days", kPCDDefaultHealthAuditRetentionDays);
+        } else {
+            info.healthAuditEnabled = YES;
+            info.healthAuditMaxBytes = kPCDDefaultHealthAuditMaxBytes;
+            info.healthAuditWeeklyUploads = kPCDDefaultHealthAuditWeeklyUploads;
+            info.healthAuditRetentionDays = kPCDDefaultHealthAuditRetentionDays;
+        }
         completion(info, nil);
     });
 }
@@ -842,7 +888,8 @@ static NSData * _Nullable readExactSliceFromFD(int fd, unsigned long long offset
             completion(nil, pcdUploadError(NSUserCancelledError, @"Upload cancelled."));
             return;
         }
-        if (target.type == PCDUploadTargetTypeGitHubIssue && (!session || session.uploadToken.length == 0)) {
+        if ((target.type == PCDUploadTargetTypeGitHubIssue || target.type == PCDUploadTargetTypeHealthAudit) &&
+            (!session || session.uploadToken.length == 0)) {
             completion(nil, pcdUploadError(401, @"Sign in with GitHub before uploading."));
             return;
         }
@@ -851,6 +898,15 @@ static NSData * _Nullable readExactSliceFromFD(int fd, unsigned long long offset
         NSDictionary *targetDict = nil;
         if (target.type == PCDUploadTargetTypeUploadCode) {
             targetDict = @{@"type": @"upload_code"};
+        } else if (target.type == PCDUploadTargetTypeHealthAudit) {
+            if (target.repo.length > 0) {
+                targetDict = @{
+                    @"type": @"health_audit",
+                    @"repo": target.repo,
+                };
+            } else {
+                targetDict = @{@"type": @"health_audit"};
+            }
         } else {
             targetDict = @{
                 @"type": @"github_issue",
@@ -859,15 +915,20 @@ static NSData * _Nullable readExactSliceFromFD(int fd, unsigned long long offset
             };
         }
 
+        NSString *effectiveContentType = metadata.contentType.length > 0
+            ? metadata.contentType
+            : (target.type == PCDUploadTargetTypeHealthAudit ? kPCDHealthAuditContentType : @"application/zip");
+        BOOL effectiveRedacted = (target.type == PCDUploadTargetTypeHealthAudit) ? YES : metadata.redactedIdentifiers;
+
         NSDictionary *initPayload = @{
             @"target": targetDict,
             @"filename": filename.length > 0 ? filename : pcencPath.lastPathComponent,
             @"total_bytes": @(totalBytes),
             @"sha256": sha256Hex ?: @"",
-            @"content_type": metadata.contentType.length > 0 ? metadata.contentType : @"application/zip",
+            @"content_type": effectiveContentType,
             @"envelope_version": @(1),
             @"key_id": metadata.keyID.length > 0 ? metadata.keyID : [PCDUploadClient resolveRecipientKeyID],
-            @"redacted_identifiers": @(metadata.redactedIdentifiers),
+            @"redacted_identifiers": @(effectiveRedacted),
             @"client": kPCDUploadClientName,
             @"client_version": kPCDUploadClientVersion,
             @"stage": metadata.stage ?: @"",

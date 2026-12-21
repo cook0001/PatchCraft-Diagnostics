@@ -1,4 +1,5 @@
 #import "PCDDiagnosticsRunner.h"
+#import "PCDUploadConfig.h"
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -122,8 +123,135 @@ static const unsigned long long kPCDMaxOpenCoreLogBytes = 10ULL * 1024ULL * 1024
     return NSHomeDirectory();
 }
 
++ (NSArray<NSString *> *)healthAuditWindows {
+    return @[@"1h", @"6h", @"24h", @"7d"];
+}
+
 + (NSString *)openCoreLogsDirectory {
     return [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Logs/PatchCraft/Diagnostics/opencore-logs"];
+}
+
++ (NSString *)healthAuditsDirectory {
+    return [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Logs/PatchCraft/Diagnostics/health-audits"];
+}
+
++ (NSString *)healthSchedulePlistPath {
+    NSString *name = [NSString stringWithFormat:@"%@.plist", kPCDHealthScheduleLabel];
+    return [[NSHomeDirectory() stringByAppendingPathComponent:@"Library/LaunchAgents"] stringByAppendingPathComponent:name];
+}
+
++ (BOOL)isWeeklyHealthScheduleInstalled {
+    return [[NSFileManager defaultManager] fileExistsAtPath:[self healthSchedulePlistPath]];
+}
+
++ (NSDictionary<NSString *, id> *)buildWeeklyHealthSchedulePlistForScriptPath:(NSString *)scriptPath
+                                                              outputDirectory:(NSString *)outputDir {
+    NSString *logPath = [outputDir stringByAppendingPathComponent:@"schedule.log"];
+    return @{
+        @"Label": kPCDHealthScheduleLabel,
+        @"ProgramArguments": @[
+            @"/bin/zsh",
+            scriptPath,
+            @"--health-audit",
+            @"--health-window",
+            @"7d",
+            @"--out",
+            outputDir,
+            @"--non-interactive",
+            @"--no-reveal",
+        ],
+        @"StartCalendarInterval": @{
+            @"Weekday": @(0),
+            @"Hour": @(10),
+            @"Minute": @(0),
+        },
+        @"LowPriorityIO": @YES,
+        @"ProcessType": @"Background",
+        @"RunAtLoad": @NO,
+        @"StandardOutPath": logPath,
+        @"StandardErrorPath": logPath,
+    };
+}
+
++ (void)runLaunchctlWithArguments:(NSArray<NSString *> *)arguments {
+    NSTask *task = [[NSTask alloc] init];
+    task.launchPath = @"/bin/launchctl";
+    task.arguments = arguments;
+    task.standardOutput = [NSFileHandle fileHandleWithNullDevice];
+    task.standardError = [NSFileHandle fileHandleWithNullDevice];
+    @try {
+        [task launch];
+        [task waitUntilExit];
+    } @catch (NSException *ignored) {
+        (void)ignored;
+    }
+}
+
++ (BOOL)installWeeklyHealthScheduleWithError:(NSError **)error {
+    NSString *srcScript = [self findCollectorScript];
+    if (!srcScript) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"dev.patchcraft.diagnostics.runner"
+                                         code:501
+                                     userInfo:@{NSLocalizedDescriptionKey: @"Bundled collector script was not found."}];
+        }
+        return NO;
+    }
+
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *outDir = [self healthAuditsDirectory];
+    NSString *plistPath = [self healthSchedulePlistPath];
+    NSString *launchAgentsDir = plistPath.stringByDeletingLastPathComponent;
+
+    if (![fm createDirectoryAtPath:outDir withIntermediateDirectories:YES attributes:nil error:error] ||
+        ![fm createDirectoryAtPath:launchAgentsDir withIntermediateDirectories:YES attributes:nil error:error]) {
+        return NO;
+    }
+
+    NSString *targetScript = srcScript;
+    if (![srcScript hasPrefix:@"/Applications/PatchCraft Diagnostics.app/Contents/Resources/"]) {
+        NSString *appSupportDir = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/PatchCraft/Diagnostics"];
+        if (![fm createDirectoryAtPath:appSupportDir withIntermediateDirectories:YES attributes:nil error:error]) {
+            return NO;
+        }
+        targetScript = [appSupportDir stringByAppendingPathComponent:@"Collect-PatchCraft-Diagnostics.command"];
+        [fm removeItemAtPath:targetScript error:nil];
+        if (![fm copyItemAtPath:srcScript toPath:targetScript error:error]) {
+            return NO;
+        }
+        [fm setAttributes:@{NSFilePosixPermissions: @(0755)} ofItemAtPath:targetScript error:nil];
+    }
+
+    NSDictionary<NSString *, id> *plistObj = [self buildWeeklyHealthSchedulePlistForScriptPath:targetScript outputDirectory:outDir];
+    NSData *plistData = [NSPropertyListSerialization dataWithPropertyList:plistObj
+                                                                   format:NSPropertyListXMLFormat_v1_0
+                                                                  options:0
+                                                                    error:error];
+    if (!plistData) {
+        return NO;
+    }
+    if (![plistData writeToFile:plistPath options:NSDataWritingAtomic error:error]) {
+        return NO;
+    }
+    [fm setAttributes:@{NSFilePosixPermissions: @(0644)} ofItemAtPath:plistPath error:nil];
+
+    NSString *guiDomain = [NSString stringWithFormat:@"gui/%u", getuid()];
+    NSString *serviceTarget = [NSString stringWithFormat:@"%@/%@", guiDomain, kPCDHealthScheduleLabel];
+    [self runLaunchctlWithArguments:@[@"bootout", serviceTarget]];
+    [self runLaunchctlWithArguments:@[@"bootstrap", guiDomain, plistPath]];
+    return YES;
+}
+
++ (BOOL)uninstallWeeklyHealthScheduleWithError:(NSError **)error {
+    NSString *plistPath = [self healthSchedulePlistPath];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if (![fm fileExistsAtPath:plistPath]) {
+        return YES;
+    }
+    NSString *serviceTarget = [NSString stringWithFormat:@"gui/%u/%@", getuid(), kPCDHealthScheduleLabel];
+    [self runLaunchctlWithArguments:@[@"bootout", serviceTarget]];
+    [self runLaunchctlWithArguments:@[@"unload", plistPath]];
+    return [fm removeItemAtPath:plistPath error:error];
 }
 
 + (BOOL)isRegularNonSymlinkFile:(NSString *)path {
@@ -854,6 +982,8 @@ static const unsigned long long kPCDMaxOpenCoreLogBytes = 10ULL * 1024ULL * 1024
         @"owner_uid_gid": @"OWNER_UID_GID",
         @"caller_user": @"CALLER_USER",
         @"caller_home": @"CALLER_HOME",
+        @"health_window": @"HEALTH_WINDOW",
+        @"health_out": @"HEALTH_OUT",
     };
     NSDictionary<NSString *, NSString *> *boolMap = @{
         @"no_unified_log": @"NO_UNIFIED_LOG",
@@ -862,6 +992,7 @@ static const unsigned long long kPCDMaxOpenCoreLogBytes = 10ULL * 1024ULL * 1024
         @"no_reveal": @"NO_REVEAL",
         @"no_split": @"NO_SPLIT",
         @"redact_identifiers": @"REDACT_IDENTIFIERS",
+        @"health_audit": @"HEALTH_AUDIT",
     };
 
     for (NSString *k in [scalarMap.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
@@ -1443,6 +1574,74 @@ static const unsigned long long kPCDMaxOpenCoreLogBytes = 10ULL * 1024ULL * 1024
             }
             result.bundlePaths = found;
             result.outputLines = lines;
+        } @finally {
+            if (tmpDir.length > 0) {
+                [[NSFileManager defaultManager] removeItemAtPath:tmpDir error:nil];
+            }
+        }
+
+        completion(result);
+    });
+}
+
+- (void)runHealthAuditWithWindow:(NSString *)window
+                 outputDirectory:(nullable NSString *)outputDirectory
+                          onLine:(nullable PCDOutputLineHandler)onLine
+                      completion:(PCDCompletionHandler)completion {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        PCDDiagnosticsResult *result = [[PCDDiagnosticsResult alloc] init];
+        NSMutableArray<NSString *> *lines = [NSMutableArray array];
+
+        NSString *script = [PCDDiagnosticsRunner findCollectorScript];
+        if (!script) {
+            result.exitCode = 1;
+            result.errorMessage = @"Bundled collector script (Collect-PatchCraft-Diagnostics.command) was not found.";
+            completion(result);
+            return;
+        }
+
+        NSString *cleanWindow = [[PCDDiagnosticsRunner healthAuditWindows] containsObject:window] ? window : @"24h";
+        NSString *destDir = outputDirectory.length > 0 ? outputDirectory : [PCDDiagnosticsRunner healthAuditsDirectory];
+        [[NSFileManager defaultManager] createDirectoryAtPath:destDir withIntermediateDirectories:YES attributes:nil error:nil];
+
+        NSString *progressPath = nil;
+        NSString *tmpDir = nil;
+        NSError *optErr = nil;
+        NSString *optPath = [PCDDiagnosticsRunner writeOptions:@{
+            @"health_audit": @YES,
+            @"health_window": cleanWindow,
+            @"out": destDir,
+            @"no_reveal": @YES,
+            @"caller_user": NSUserName() ?: @"",
+            @"caller_home": NSHomeDirectory() ?: @"",
+        }
+                                               progressLogPath:&progressPath
+                                                    tempDirOut:&tmpDir
+                                                         error:&optErr];
+        if (!optPath) {
+            result.exitCode = 1;
+            result.errorMessage = optErr.localizedDescription ?: @"Could not create temporary options file.";
+            completion(result);
+            return;
+        }
+
+        @try {
+            result.exitCode = [self runUnprivilegedScript:script optionsPath:optPath outputLines:lines onLine:onLine];
+            NSMutableArray<NSString *> *paths = [NSMutableArray array];
+            NSFileManager *fm = [NSFileManager defaultManager];
+            for (NSString *line in lines) {
+                if ([line hasPrefix:@"OUTPUT_HEALTH_JSON: "]) {
+                    NSString *p = [[line substringFromIndex:[@"OUTPUT_HEALTH_JSON: " length]] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                    if (p.length > 0 && [fm fileExistsAtPath:p] && ![paths containsObject:p]) {
+                        [paths addObject:p];
+                    }
+                }
+            }
+            result.bundlePaths = paths;
+            result.outputLines = lines;
+            if (result.exitCode != 0 && result.errorMessage.length == 0) {
+                result.errorMessage = [NSString stringWithFormat:@"Health audit exited with status %d.", result.exitCode];
+            }
         } @finally {
             if (tmpDir.length > 0) {
                 [[NSFileManager defaultManager] removeItemAtPath:tmpDir error:nil];

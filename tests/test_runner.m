@@ -452,6 +452,23 @@ int main(void) {
         CHECK([PCDUploadTarget parseDeepLinkURL:[NSURL URLWithString:@"patchcraft-diag://evil-action?code=PCUP-AB12-CD34"] error:&parseErr] == nil);
         CHECK([PCDUploadTarget parseDeepLinkURL:[NSURL URLWithString:@"patchcraft-diag://send-logs?repo=cook0001/BridgePatcher&issue=-5"] error:&parseErr] == nil);
 
+        // 10b. Health audit deep-link, target, and LaunchAgent plist construction
+        PCDUploadTarget *dlHealth = [PCDUploadTarget parseDeepLinkURL:[NSURL URLWithString:@"patchcraft-diag://health-audit"] error:&parseErr];
+        CHECK(dlHealth != nil && dlHealth.type == PCDUploadTargetTypeHealthAudit && dlHealth.repo.length == 0);
+
+        PCDUploadTarget *dlHealthRepo = [PCDUploadTarget parseDeepLinkURL:[NSURL URLWithString:@"patchcraft-diag://health-audit?repo=cook0001/BridgePatcher"] error:&parseErr];
+        CHECK(dlHealthRepo != nil && dlHealthRepo.type == PCDUploadTargetTypeHealthAudit && [dlHealthRepo.repo isEqualToString:@"cook0001/BridgePatcher"]);
+        CHECK([PCDUploadTarget parseDeepLinkURL:[NSURL URLWithString:@"patchcraft-diag://health-audit?repo=../evil"] error:&parseErr] == nil);
+
+        NSDictionary<NSString *, id> *schedPlist = [PCDDiagnosticsRunner buildWeeklyHealthSchedulePlistForScriptPath:@"/Applications/PatchCraft Diagnostics.app/Contents/Resources/Collect-PatchCraft-Diagnostics.command"
+                                                                                                     outputDirectory:@"/tmp/health-audits"];
+        CHECK([schedPlist[@"Label"] isEqualToString:@"dev.patchcraft.diagnostics.health"]);
+        CHECK([schedPlist[@"RunAtLoad"] boolValue] == NO);
+        CHECK([schedPlist[@"LowPriorityIO"] boolValue] == YES);
+        NSArray<NSString *> *schedArgs = schedPlist[@"ProgramArguments"];
+        CHECK([schedArgs containsObject:@"--health-audit"] && [schedArgs containsObject:@"--non-interactive"]);
+        CHECK(![schedArgs containsObject:@"--upload-health"]);
+
         // 11. Split archive consolidation + manifest redaction inspection
         NSString *mergeWork = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"pcd-merge-%u", getpid()]];
         NSString *p1Stage = [mergeWork stringByAppendingPathComponent:@"p1/patchcraft-diag-Test-1"];

@@ -64,6 +64,14 @@ UPLOAD_KEY_ID="${PATCHCRAFT_UPLOAD_KEY_ID:-pc-log-2026-01}"
 UPLOAD_PUBKEY_PATH="${PATCHCRAFT_UPLOAD_PUBKEY:-}"
 UPLOAD_MAX_BYTES=262144000
 UPLOAD_CHUNK_BYTES=16777216
+HEALTH_AUDIT_MODE=0
+HEALTH_WINDOW="24h"
+HEALTH_OUT=""
+UPLOAD_HEALTH=0
+HEALTH_SCHEDULE_ACTION=""
+HEALTH_AUDIT_CONTENT_TYPE="application/vnd.patchcraft.health-audit+json"
+HEALTH_AUDIT_MAX_BYTES=262144
+HEALTH_SCHEDULE_LABEL="dev.patchcraft.diagnostics.health"
 UPLOAD_EMBEDDED_PUBKEY='
 -----BEGIN PUBLIC KEY-----
 MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAq8kUzlmN5OYgVq1Dlls5
@@ -206,6 +214,16 @@ Options:
   --upload-endpoint URL     Override upload server endpoint (HTTPS or localhost/127.0.0.1)
   --upload-pubkey PATH      Override recipient RSA SPKI public key PEM path
   --upload-key-id ID        Override recipient key_id (default: pc-log-2026-01)
+  --health-audit            Run a fast, unprivileged local health audit producing a small,
+                            strictly structured, PII-free JSON summary (no raw logs)
+  --health-window WINDOW    Unified log window for --health-audit: 1h, 6h, 24h (default), 7d
+  --health-out PATH         Write health audit JSON to exact path (or '-' for stdout)
+  --upload-health           Encrypt (.pcenc v1) and submit the health audit JSON via GitHub
+                            Device Flow to the volunteer health_audit lane
+  --install-weekly-schedule Install an opt-in user LaunchAgent (Sundays 10:00, local only)
+  --uninstall-weekly-schedule
+                            Remove the weekly local health-audit LaunchAgent
+  --schedule-status         Print whether the weekly local health-audit LaunchAgent is installed
   -h, --help                Show this help and exit
 EOF
 }
@@ -1447,6 +1465,10 @@ parse_options_file() {
             CALLER_USER) [[ -n "$opt_val" ]] && { REAL_USER="$opt_val"; resolve_real_full_name; } ;;
             CALLER_HOME) [[ -n "$opt_val" && -d "$opt_val" ]] && REAL_HOME="$opt_val" ;;
             PROGRESS_LOG) PROGRESS_LOG="$opt_val" ;;
+            HEALTH_AUDIT) [[ "$opt_val" == "1" || "$opt_val" == "true" ]] && HEALTH_AUDIT_MODE=1 ;;
+            HEALTH_WINDOW) [[ -n "$opt_val" ]] && HEALTH_WINDOW="$opt_val" ;;
+            HEALTH_OUT) [[ -n "$opt_val" ]] && HEALTH_OUT="$opt_val" ;;
+            UPLOAD_HEALTH) [[ "$opt_val" == "1" || "$opt_val" == "true" ]] && UPLOAD_HEALTH=1 ;;
         esac
     done < "$opt_file"
 }
@@ -4476,41 +4498,48 @@ upload_bundle_file() {
         return 1
     fi
 
-    if [[ -n "$UPLOAD_URL" ]]; then
-        if ! upload_parse_github_target "$UPLOAD_URL"; then
-            print -r -- "Upload error: invalid --upload-url (expected https://github.com/owner/repo/issues/N or owner/repo#N)." >&2
-            return 1
+    if [[ $UPLOAD_HEALTH -eq 0 ]]; then
+        if [[ -n "$UPLOAD_URL" ]]; then
+            if ! upload_parse_github_target "$UPLOAD_URL"; then
+                print -r -- "Upload error: invalid --upload-url (expected https://github.com/owner/repo/issues/N or owner/repo#N)." >&2
+                return 1
+            fi
         fi
-    fi
 
-    if [[ -z "$UPLOAD_CODE" && ( -z "$UPLOAD_REPO" || -z "$UPLOAD_ISSUE" ) ]]; then
-        if [[ $NON_INTERACTIVE -eq 0 ]]; then
-            local target_in=""
-            print -r -- ""
-            print -rn -- "Enter GitHub Issue/PR URL (or owner/repo#N), or a maintainer upload code: "
-            IFS= read -r target_in
-            if upload_parse_github_target "$target_in"; then
-                :
-            elif upload_valid_code "$target_in"; then
-                UPLOAD_CODE="$target_in"
+        if [[ -z "$UPLOAD_CODE" && ( -z "$UPLOAD_REPO" || -z "$UPLOAD_ISSUE" ) ]]; then
+            if [[ $NON_INTERACTIVE -eq 0 ]]; then
+                local target_in=""
+                print -r -- ""
+                print -rn -- "Enter GitHub Issue/PR URL (or owner/repo#N), or a maintainer upload code: "
+                IFS= read -r target_in
+                if upload_parse_github_target "$target_in"; then
+                    :
+                elif upload_valid_code "$target_in"; then
+                    UPLOAD_CODE="$target_in"
+                else
+                    print -r -- "Upload error: unrecognized GitHub Issue/PR URL or upload code." >&2
+                    return 1
+                fi
             else
-                print -r -- "Upload error: unrecognized GitHub Issue/PR URL or upload code." >&2
+                print -r -- "Upload error: specify --upload-url, --upload-repo + --upload-issue, or --upload-code." >&2
+                return 1
+            fi
+        fi
+
+        if [[ -n "$UPLOAD_CODE" ]]; then
+            if ! upload_valid_code "$UPLOAD_CODE"; then
+                print -r -- "Upload error: invalid --upload-code format." >&2
                 return 1
             fi
         else
-            print -r -- "Upload error: specify --upload-url, --upload-repo + --upload-issue, or --upload-code." >&2
-            return 1
-        fi
-    fi
-
-    if [[ -n "$UPLOAD_CODE" ]]; then
-        if ! upload_valid_code "$UPLOAD_CODE"; then
-            print -r -- "Upload error: invalid --upload-code format." >&2
-            return 1
+            if ! upload_valid_repo_slug "$UPLOAD_REPO" || [[ "$UPLOAD_ISSUE" != <-> || "$UPLOAD_ISSUE" -le 0 ]]; then
+                print -r -- "Upload error: invalid GitHub target ($UPLOAD_REPO #$UPLOAD_ISSUE)." >&2
+                return 1
+            fi
         fi
     else
-        if ! upload_valid_repo_slug "$UPLOAD_REPO" || [[ "$UPLOAD_ISSUE" != <-> || "$UPLOAD_ISSUE" -le 0 ]]; then
-            print -r -- "Upload error: invalid GitHub target ($UPLOAD_REPO #$UPLOAD_ISSUE)." >&2
+        if [[ -n "$UPLOAD_REPO" ]] && ! upload_valid_repo_slug "$UPLOAD_REPO"; then
+            print -r -- "Upload error: invalid --upload-repo ($UPLOAD_REPO)." >&2
             return 1
         fi
     fi
@@ -4533,8 +4562,16 @@ upload_bundle_file() {
         return 1
     fi
 
+    local upload_ct="application/zip"
+    local effective_max_bytes="$UPLOAD_MAX_BYTES"
+    if [[ $UPLOAD_HEALTH -eq 1 ]]; then
+        upload_ct="$HEALTH_AUDIT_CONTENT_TYPE"
+        effective_max_bytes="$HEALTH_AUDIT_MAX_BYTES"
+        redacted_flag=1
+    fi
+
     # Optional preflight /v1/info (UX limits + early retired-key check)
-    local info_code info_json srv_max srv_chunk
+    local info_code info_json srv_max srv_chunk srv_health_max
     info_code="$(upload_http_json "GET" "${endpoint}/v1/info" "" "" "$up_work/info.json" 2>/dev/null || echo 000)"
     if [[ "$info_code" == "200" ]]; then
         info_json="$(/bin/cat "$up_work/info.json" 2>/dev/null || echo "")"
@@ -4542,6 +4579,12 @@ upload_bundle_file() {
         srv_chunk="$(upload_json_int "$info_json" "chunk_size_bytes")"
         [[ -n "$srv_max" && "$srv_max" -gt 0 ]] && UPLOAD_MAX_BYTES="$srv_max"
         [[ -n "$srv_chunk" && "$srv_chunk" -gt 0 ]] && UPLOAD_CHUNK_BYTES="$srv_chunk"
+        if [[ $UPLOAD_HEALTH -eq 1 ]]; then
+            srv_health_max="$(upload_json_int "$info_json" "max_bytes")"
+            [[ -n "$srv_health_max" && "$srv_health_max" -gt 0 ]] && effective_max_bytes="$srv_health_max"
+        else
+            effective_max_bytes="$UPLOAD_MAX_BYTES"
+        fi
         if [[ "$info_json" == *'"accepted_key_ids"'* && "$info_json" != *"\"$UPLOAD_KEY_ID\""* ]]; then
             print -r -- "Upload error: pinned key '$UPLOAD_KEY_ID' is retired on $endpoint. Download the latest Collect-PatchCraft-Diagnostics.command." >&2
             cleanup_upload
@@ -4555,7 +4598,7 @@ upload_bundle_file() {
     pcenc_path="$up_work/$pcenc_name"
 
     print -r -- "Encrypting $base_name locally (.pcenc v1, key $UPLOAD_KEY_ID)..."
-    if ! upload_encrypt_pcenc "$zip_path" "$pcenc_path" "$pub_pem" "$UPLOAD_KEY_ID" "application/zip" "$up_work"; then
+    if ! upload_encrypt_pcenc "$zip_path" "$pcenc_path" "$pub_pem" "$UPLOAD_KEY_ID" "$upload_ct" "$up_work"; then
         cleanup_upload
         return 1
     fi
@@ -4563,15 +4606,15 @@ upload_bundle_file() {
     local total_bytes pcenc_sha
     total_bytes="$(/usr/bin/stat -f%z "$pcenc_path" 2>/dev/null || echo 0)"
     pcenc_sha="$(/usr/bin/shasum -a 256 "$pcenc_path" | /usr/bin/awk '{print $1}')"
-    if (( total_bytes <= 0 || total_bytes > UPLOAD_MAX_BYTES )); then
-        print -r -- "Upload error: encrypted archive size ($total_bytes bytes) exceeds server max ($UPLOAD_MAX_BYTES bytes)." >&2
+    if (( total_bytes <= 0 || total_bytes > effective_max_bytes )); then
+        print -r -- "Upload error: encrypted payload size ($total_bytes bytes) exceeds server max ($effective_max_bytes bytes)." >&2
         cleanup_upload
         return 1
     fi
 
     local auth_hdr=""
     UPLOAD_SESSION_TOKEN=""
-    if [[ -n "$UPLOAD_CODE" ]]; then
+    if [[ -n "$UPLOAD_CODE" && $UPLOAD_HEALTH -eq 0 ]]; then
         auth_hdr="X-Upload-Code: $UPLOAD_CODE"
     else
         if ! upload_device_flow_auth "$endpoint" "$up_work"; then
@@ -4582,7 +4625,13 @@ upload_bundle_file() {
     fi
 
     local target_json redacted_json init_body init_code init_json
-    if [[ -n "$UPLOAD_CODE" ]]; then
+    if [[ $UPLOAD_HEALTH -eq 1 ]]; then
+        if [[ -n "$UPLOAD_REPO" ]]; then
+            target_json="{\"type\":\"health_audit\",\"repo\":\"$(upload_json_escape "$UPLOAD_REPO")\"}"
+        else
+            target_json='{"type":"health_audit"}'
+        fi
+    elif [[ -n "$UPLOAD_CODE" ]]; then
         target_json='{"type":"upload_code"}'
     else
         target_json="{\"type\":\"github_issue\",\"repo\":\"$(upload_json_escape "$UPLOAD_REPO")\",\"number\":$UPLOAD_ISSUE}"
@@ -4590,7 +4639,7 @@ upload_bundle_file() {
     redacted_json="false"
     [[ "$redacted_flag" -eq 1 ]] && redacted_json="true"
 
-    init_body="{\"target\":${target_json},\"filename\":\"$(upload_json_escape "$pcenc_name")\",\"total_bytes\":${total_bytes},\"sha256\":\"${pcenc_sha}\",\"content_type\":\"application/zip\",\"envelope_version\":1,\"key_id\":\"$(upload_json_escape "$UPLOAD_KEY_ID")\",\"redacted_identifiers\":${redacted_json},\"client\":\"patchcraft-diagnostics-cli\",\"client_version\":\"$(upload_json_escape "$SCRIPT_VERSION")\",\"stage\":\"$(upload_json_escape "$stage_text")\",\"mac_model\":\"$(upload_json_escape "$mac_model")\"}"
+    init_body="{\"target\":${target_json},\"filename\":\"$(upload_json_escape "$pcenc_name")\",\"total_bytes\":${total_bytes},\"sha256\":\"${pcenc_sha}\",\"content_type\":\"$(upload_json_escape "$upload_ct")\",\"envelope_version\":1,\"key_id\":\"$(upload_json_escape "$UPLOAD_KEY_ID")\",\"redacted_identifiers\":${redacted_json},\"client\":\"patchcraft-diagnostics-cli\",\"client_version\":\"$(upload_json_escape "$SCRIPT_VERSION")\",\"stage\":\"$(upload_json_escape "$stage_text")\",\"mac_model\":\"$(upload_json_escape "$mac_model")\"}"
 
     print -r -- "Initializing encrypted upload to $endpoint..."
     init_code="$(upload_http_json "POST" "${endpoint}/v1/uploads" "$init_body" "$auth_hdr" "$up_work/init.json")" || {
@@ -4694,6 +4743,647 @@ upload_bundle_file() {
         print -r -- "  Share this Upload ID in your GitHub issue or Discord thread: $ref_id"
     fi
     return 0
+}
+
+# === Local Health Audit & Optional Weekly LaunchAgent ===
+
+health_audit_window_hours() {
+    case "$1" in
+        1h) echo 1 ;;
+        6h) echo 6 ;;
+        24h) echo 24 ;;
+        7d) echo 168 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Pure BSD-awk syslog Fault/Error template normalizer and Sandbox denial extractor
+# (compatible with macOS 10.13-26 BSD awk; avoids {m,n} interval quantifiers).
+# Expects input already scrubbed via REDACT_IDENTIFIERS=1 sanitize_text.
+health_audit_analyze_syslog() {
+    LC_ALL=C /usr/bin/awk '
+    function clean_token(s, max_len) {
+        gsub(/[^A-Za-z0-9._:+@\/ -]/, "", s)
+        gsub(/[[:space:]]+/, " ", s)
+        sub(/^ /, "", s); sub(/ $/, "", s)
+        if (length(s) > max_len) s = substr(s, 1, max_len)
+        return s
+    }
+    function classify_sandbox_target(t) {
+        sub(/^[[:space:]]+/, "", t)
+        sub(/[[:space:]]+$/, "", t)
+        if (t == "") return "<NONE>"
+        if (t ~ /^\/System\//) return "/System/..."
+        if (t ~ /^\/Library\//) return "/Library/..."
+        if (t ~ /^\/Applications\//) return "/Applications/..."
+        if (t ~ /^\/Users\//) return "/Users/<USER>"
+        if (t ~ /^\/private\/var\// || t ~ /^\/var\//) return "/var/..."
+        if (t ~ /^\/private\/tmp\// || t ~ /^\/tmp\//) return "/tmp/..."
+        if (t ~ /^\/dev\//) return "/dev/..."
+        if (t ~ /^(com|org|net|io|dev|apple)\.[A-Za-z0-9._-]+$/) {
+            if (length(t) > 64) t = substr(t, 1, 64)
+            return t
+        }
+        return "<OTHER>"
+    }
+    function normalize_msg(m) {
+        gsub(/https?:\/\/[^[:space:]"'"'"'<>()]+/, "<URL>", m)
+        gsub(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z][A-Za-z]+/, "<EMAIL>", m)
+        gsub(uuid_re, "<UUID>", m)
+        gsub(mac_re, "<MAC>", m)
+        gsub(ipv4_re, "<IP>", m)
+        gsub(/\/[A-Za-z0-9_.+@~-]+(\/[A-Za-z0-9_.+@~-]+)+/, "<PATH>", m)
+        gsub(/0[xX][0-9A-Fa-f]+/, "<HEX>", m)
+        gsub(/"[^"]*"/, "<STR>", m)
+        gsub(/'"'"'[^'"'"']*'"'"'/, "<STR>", m)
+        gsub(/[0-9]+/, "<NUM>", m)
+        gsub(/[^[:print:]]/, " ", m)
+        gsub(/[[:space:]]+/, " ", m)
+        sub(/^ /, "", m); sub(/ $/, "", m)
+        if (length(m) > 160) m = substr(m, 1, 160)
+        return m
+    }
+    BEGIN {
+        h4 = "[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]"
+        h8 = h4 h4
+        h12 = h8 h4
+        uuid_re = h8 "-" h4 "-" h4 "-" h4 "-" h12
+        h2 = "[0-9A-Fa-f][0-9A-Fa-f]"
+        mac_re = h2 ":" h2 ":" h2 ":" h2 ":" h2 ":" h2
+        ipv4_re = "[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+"
+        total_faults = 0
+        total_errors = 0
+        sandbox_total = 0
+    }
+    {
+        if (NF < 8) next
+        lvl = $4
+        if (lvl != "Fault" && lvl != "Error") next
+
+        # Reconstruct tail after 7 fixed syslog columns:
+        # date time thread type activity pid ttl proc: msg
+        line = $0
+        for (i = 1; i <= 7; i++) {
+            sub(/^[[:space:]]*[^[:space:]]+[[:space:]]+/, "", line)
+        }
+        cpos = index(line, ": ")
+        if (cpos <= 1) next
+        proc = clean_token(substr(line, 1, cpos - 1), 64)
+        msg = substr(line, cpos + 2)
+        if (proc == "" || msg == "") next
+
+        sender = ""
+        subsystem = ""
+        if (substr(msg, 1, 1) == "(") {
+            rp = index(msg, ") ")
+            if (rp > 2 && rp < 80) {
+                sender = clean_token(substr(msg, 2, rp - 2), 64)
+                msg = substr(msg, rp + 2)
+            }
+        }
+        if (substr(msg, 1, 1) == "[") {
+            rb = index(msg, "] ")
+            if (rb > 2 && rb < 100) {
+                subsystem = clean_token(substr(msg, 2, rb - 2), 80)
+                msg = substr(msg, rb + 2)
+            }
+        }
+
+        if (lvl == "Fault") total_faults++
+        else total_errors++
+
+        # Extract Sandbox denials into allowlisted (process, operation, target_class)
+        if (index(msg, "Sandbox: ") > 0 && index(msg, " deny(") > 0) {
+            sb = msg
+            sub(/^.*Sandbox: /, "", sb)
+            sp = sb
+            sub(/\(.*/, "", sp)
+            sp = clean_token(sp, 64)
+            rest = sb
+            sub(/^.* deny\([^)]*\)[[:space:]]+/, "", rest)
+            nparts = split(rest, sparts, /[[:space:]]+/)
+            op = (nparts >= 1) ? clean_token(sparts[1], 48) : "unknown"
+            tgt = (nparts >= 2) ? classify_sandbox_target(sparts[2]) : "<NONE>"
+            if (sp != "" && op != "") {
+                skey = sp "\t" op "\t" tgt
+                sbx_counts[skey]++
+                sandbox_total++
+            }
+        }
+
+        tmpl = normalize_msg(msg)
+        if (tmpl == "") next
+        snd_out = (sender != "") ? sender : "-"
+        sub_out = (subsystem != "") ? subsystem : "-"
+        key = lvl "\t" proc "\t" snd_out "\t" sub_out "\t" tmpl
+        sig_counts[key]++
+        if (sig_counts[key] == 1) {
+            if (lvl == "Fault") unique_faults++
+            else unique_errors++
+        }
+    }
+    END {
+        printf "META\t%d\t%d\t%d\t%d\t%d\n", total_faults + 0, total_errors + 0, unique_faults + 0, unique_errors + 0, sandbox_total + 0
+        for (k in sig_counts) {
+            printf "SIG\t%d\t%s\n", sig_counts[k], k
+        }
+        for (sk in sbx_counts) {
+            printf "SBX\t%d\t%s\n", sbx_counts[sk], sk
+        }
+    }'
+}
+
+# Pure BSD-awk extractor for DiagnosticReports (.ips/.crash/.panic) headers.
+# Emits strictly: CRASH\t<count>\t<kind>\t<process>\t<exception>\t<faulting_module>
+health_audit_parse_crash_header() {
+    local kind="$1"
+    LC_ALL=C PCD_CRASH_KIND="$kind" /usr/bin/awk '
+    function clean_id(s, max_len) {
+        gsub(/[^A-Za-z0-9._()+-]/, " ", s)
+        gsub(/[[:space:]]+/, " ", s)
+        sub(/^ /, "", s); sub(/ $/, "", s)
+        if (length(s) > max_len) s = substr(s, 1, max_len)
+        return s
+    }
+    function json_val(line, key,    p, rest, q) {
+        p = index(line, "\"" key "\"")
+        if (p == 0) return ""
+        rest = substr(line, p + length(key) + 2)
+        sub(/^[[:space:]]*:[[:space:]]*"/, "", rest)
+        q = index(rest, "\"")
+        if (q <= 1) return ""
+        return substr(rest, 1, q - 1)
+    }
+    BEGIN {
+        kind = ENVIRON["PCD_CRASH_KIND"]
+        proc = ""; exc = ""; sig = ""; mod = ""
+    }
+    {
+        if (proc == "") {
+            if ($0 ~ /^Process:[[:space:]]+/) {
+                t = $0; sub(/^Process:[[:space:]]+/, "", t); sub(/[[:space:]]*\[.*/, "", t)
+                proc = clean_id(t, 64)
+            } else if (index($0, "\"procName\"") > 0) {
+                proc = clean_id(json_val($0, "procName"), 64)
+            } else if (index($0, "\"app_name\"") > 0) {
+                proc = clean_id(json_val($0, "app_name"), 64)
+            }
+        }
+        if (exc == "") {
+            if ($0 ~ /^Exception Type:[[:space:]]+/) {
+                t = $0; sub(/^Exception Type:[[:space:]]+/, "", t)
+                exc = clean_id(t, 64)
+            } else if (index($0, "\"exception\"") > 0 && index($0, "\"type\"") > 0) {
+                exc = clean_id(json_val($0, "type"), 40)
+                sig = clean_id(json_val($0, "signal"), 20)
+                if (sig != "" && exc != "") exc = exc " (" sig ")"
+            }
+        }
+        if (kind == "panic" && index($0, "panicString") > 0) {
+            if (exc == "") exc = "kernel_panic"
+            if (proc == "") proc = "kernel"
+        }
+        if (mod == "") {
+            if ($0 ~ /Dependency: com\.[A-Za-z0-9._-]+/ || $0 ~ /kext in backtrace:/) {
+                t = $0; sub(/^.*: /, "", t); sub(/[[:space:]].*/, "", t)
+                mod = clean_id(t, 64)
+            } else if ($0 ~ /^0[[:space:]]+[A-Za-z0-9._-]+[[:space:]]+0x/) {
+                split($0, f, /[[:space:]]+/)
+                mod = clean_id(f[2], 64)
+            } else if (index($0, "\"imageName\"") > 0) {
+                mod = clean_id(json_val($0, "imageName"), 64)
+            }
+        }
+    }
+    END {
+        if (kind == "panic") {
+            if (proc == "") proc = "kernel"
+            if (exc == "") exc = "kernel_panic"
+        }
+        if (proc == "") proc = "unknown"
+        if (exc == "") exc = "unknown"
+        if (mod == "") mod = "unknown"
+        printf "%s\t%s\t%s\t%s\n", kind, proc, exc, mod
+    }'
+}
+
+health_audit_collect_gpus() {
+    /usr/sbin/ioreg -l -w0 -c IOPCIDevice 2>/dev/null | LC_ALL=C /usr/bin/awk '
+    function le16_hex(raw) {
+        if (length(raw) < 4) return ""
+        return "0x" tolower(substr(raw, 3, 2) substr(raw, 1, 2))
+    }
+    function flush_dev() {
+        if (cls != "" && substr(cls, 5, 2) == "03" && vid != "" && did != "") {
+            v = le16_hex(vid)
+            d = le16_hex(did)
+            m = model_name
+            if (m == "") m = ioname
+            gsub(/[^A-Za-z0-9 ._+()\/-]/, "", m)
+            if (length(m) > 64) m = substr(m, 1, 64)
+            if (m == "") m = "-"
+            printf "%s\t%s\t%s\n", v, d, m
+        }
+    }
+    /\+-o / {
+        flush_dev()
+        vid = ""; did = ""; cls = ""; ioname = ""; model_name = ""
+    }
+    /"vendor-id" = </ { vid = $0; sub(/.*</, "", vid); sub(/>.*/, "", vid) }
+    /"device-id" = </ { did = $0; sub(/.*</, "", did); sub(/>.*/, "", did) }
+    /"class-code" = </ { cls = $0; sub(/.*</, "", cls); sub(/>.*/, "", cls) }
+    /"IOName" = "/ { ioname = $0; sub(/.*"IOName" = "/, "", ioname); sub(/".*/, "", ioname) }
+    /"model" = <"/ { model_name = $0; sub(/.*"model" = <"/, "", model_name); sub(/".*/, "", model_name) }
+    END { flush_dev() }'
+}
+
+health_audit_dir_default() {
+    print -r -- "$REAL_HOME/Library/Logs/PatchCraft/Diagnostics/health-audits"
+}
+
+health_schedule_plist_path() {
+    print -r -- "$REAL_HOME/Library/LaunchAgents/${HEALTH_SCHEDULE_LABEL}.plist"
+}
+
+health_schedule_pinned_script() {
+    if [[ "$SCRIPT_PATH" == "/Applications/PatchCraft Diagnostics.app/Contents/Resources/"* ]]; then
+        print -r -- "$SCRIPT_PATH"
+    else
+        print -r -- "$REAL_HOME/Library/Application Support/PatchCraft/Diagnostics/Collect-PatchCraft-Diagnostics.command"
+    fi
+}
+
+run_schedule_status() {
+    local plist_path
+    plist_path="$(health_schedule_plist_path)"
+    if [[ -f "$plist_path" ]]; then
+        print -r -- "HEALTH_SCHEDULE_STATUS: installed"
+        print -r -- "HEALTH_SCHEDULE_PLIST: $plist_path"
+        print -r -- "HEALTH_AUDITS_DIR: $(health_audit_dir_default)"
+    else
+        print -r -- "HEALTH_SCHEDULE_STATUS: not_installed"
+        print -r -- "HEALTH_SCHEDULE_PLIST: $plist_path"
+        print -r -- "HEALTH_AUDITS_DIR: $(health_audit_dir_default)"
+    fi
+    exit 0
+}
+
+run_install_weekly_schedule() {
+    local plist_path out_dir pinned_script uid
+    plist_path="$(health_schedule_plist_path)"
+    out_dir="$(health_audit_dir_default)"
+    pinned_script="$(health_schedule_pinned_script)"
+    uid="$(/usr/bin/id -u)"
+
+    /bin/mkdir -p "${plist_path:h}" "$out_dir" "${pinned_script:h}"
+    if [[ "$pinned_script" != "$SCRIPT_PATH" ]]; then
+        /bin/cp "$SCRIPT_PATH" "$pinned_script"
+        /bin/chmod 0755 "$pinned_script"
+    fi
+
+    cat > "$plist_path" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>${HEALTH_SCHEDULE_LABEL}</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/zsh</string>
+		<string>${pinned_script}</string>
+		<string>--health-audit</string>
+		<string>--health-window</string>
+		<string>7d</string>
+		<string>--out</string>
+		<string>${out_dir}</string>
+		<string>--non-interactive</string>
+		<string>--no-reveal</string>
+	</array>
+	<key>StartCalendarInterval</key>
+	<dict>
+		<key>Weekday</key>
+		<integer>0</integer>
+		<key>Hour</key>
+		<integer>10</integer>
+		<key>Minute</key>
+		<integer>0</integer>
+	</dict>
+	<key>LowPriorityIO</key>
+	<true/>
+	<key>ProcessType</key>
+	<string>Background</string>
+	<key>RunAtLoad</key>
+	<false/>
+	<key>StandardOutPath</key>
+	<string>${out_dir}/schedule.log</string>
+	<key>StandardErrorPath</key>
+	<string>${out_dir}/schedule.log</string>
+</dict>
+</plist>
+EOF
+    /bin/chmod 0644 "$plist_path"
+
+    /bin/launchctl bootout "gui/${uid}/${HEALTH_SCHEDULE_LABEL}" >/dev/null 2>&1 || \
+        /bin/launchctl unload "$plist_path" >/dev/null 2>&1 || true
+    /bin/launchctl bootstrap "gui/${uid}" "$plist_path" >/dev/null 2>&1 || \
+        /bin/launchctl load -w "$plist_path" >/dev/null 2>&1 || true
+
+    print -r -- "Installed weekly local health-audit schedule (Sundays 10:00, local only; no automatic uploads)."
+    print -r -- "HEALTH_SCHEDULE_STATUS: installed"
+    print -r -- "HEALTH_SCHEDULE_PLIST: $plist_path"
+    print -r -- "HEALTH_AUDITS_DIR: $out_dir"
+    exit 0
+}
+
+run_uninstall_weekly_schedule() {
+    local plist_path uid
+    plist_path="$(health_schedule_plist_path)"
+    uid="$(/usr/bin/id -u)"
+
+    if [[ -f "$plist_path" ]]; then
+        /bin/launchctl bootout "gui/${uid}/${HEALTH_SCHEDULE_LABEL}" >/dev/null 2>&1 || \
+            /bin/launchctl unload "$plist_path" >/dev/null 2>&1 || true
+        /bin/rm -f "$plist_path"
+    fi
+    print -r -- "Removed weekly local health-audit schedule."
+    print -r -- "HEALTH_SCHEDULE_STATUS: not_installed"
+    exit 0
+}
+
+run_health_audit() {
+    local win_hours
+    if ! win_hours="$(health_audit_window_hours "$HEALTH_WINDOW")"; then
+        print -r -- "Invalid --health-window '$HEALTH_WINDOW' (expected 1h, 6h, 24h, or 7d)." >&2
+        exit 1
+    fi
+
+    local work_tmp
+    work_tmp="$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/patchcraft-health.XXXXXX")"
+    /bin/chmod 700 "$work_tmp"
+    cleanup_health() {
+        [[ -n "${work_tmp:-}" && -d "$work_tmp" ]] && /bin/rm -rf "$work_tmp"
+    }
+    trap cleanup_health EXIT
+
+    log_msg "Running local PatchCraft Health Audit (window: $HEALTH_WINDOW, unprivileged)..."
+
+    local reported_model real_model reported_board real_board arch cpu_brand os_ver os_build xnu_rel
+    reported_model="$(/usr/sbin/sysctl -n hw.model 2>/dev/null || echo "Unknown")"
+    real_model="$(nvram_get_clean "4D1FDA02-38C7-4A6A-9CC6-4BCCA8B30102:oem-product" || echo "")"
+    [[ -z "$real_model" ]] && real_model="$reported_model"
+    reported_board="$(/usr/sbin/ioreg -l -p IODeviceTree -d 2 2>/dev/null | LC_ALL=C /usr/bin/awk -F'"' '/"board-id"/ {print $4; exit}')"
+    real_board="$(nvram_get_clean "4D1FDA02-38C7-4A6A-9CC6-4BCCA8B30102:oem-board" || echo "")"
+    [[ -z "$real_board" ]] && real_board="${reported_board:-Unknown}"
+    arch="$(/usr/bin/uname -m 2>/dev/null || echo "unknown")"
+    cpu_brand="$(/usr/sbin/sysctl -n machdep.cpu.brand_string 2>/dev/null || echo "Unknown")"
+    os_ver="$(/usr/bin/sw_vers -productVersion 2>/dev/null || echo "Unknown")"
+    os_build="$(/usr/bin/sw_vers -buildVersion 2>/dev/null || echo "Unknown")"
+    xnu_rel="$(/usr/bin/uname -r 2>/dev/null || echo "Unknown")"
+
+    local patcher_name="none" patcher_ver="" oc_ver="" root_patched="false" root_patch_ver=""
+    local bp_ver oclp_ver manifest_info manifest_path manifest_key
+    bp_ver="$(nvram_get_clean "${PATCHER_NVRAM_GUID}:${PATCHER_NVRAM_PREFIX}Version" || echo "")"
+    oclp_ver="$(nvram_get_clean "${PATCHER_NVRAM_GUID}:${LEGACY_NVRAM_PREFIX}Version" || echo "")"
+    if [[ -n "$bp_ver" ]]; then
+        patcher_name="BridgePatcher"
+        patcher_ver="$bp_ver"
+    elif [[ -n "$oclp_ver" ]]; then
+        patcher_name="OpenCore-Legacy-Patcher"
+        patcher_ver="$oclp_ver"
+    fi
+    oc_ver="$(nvram_get_clean "${PATCHER_NVRAM_GUID}:opencore-version" || echo "")"
+    if manifest_info="$(root_patch_manifest_of "" 2>/dev/null)"; then
+        manifest_path="${manifest_info%%$'\t'*}"
+        manifest_key="${manifest_info#*$'\t'}"
+        root_patched="true"
+        root_patch_ver="$(plist_read_key "$manifest_path" "$manifest_key" || echo "")"
+        if [[ "$patcher_name" == "none" && -n "$manifest_key" ]]; then
+            patcher_name="$manifest_key"
+            patcher_ver="$root_patch_ver"
+        fi
+    fi
+
+    log_msg "Scanning Unified Log Fault/Error templates for the last $HEALTH_WINDOW..."
+    local prev_redact="$REDACT_IDENTIFIERS"
+    REDACT_IDENTIFIERS=1
+    if [[ -x /usr/bin/log ]]; then
+        /usr/bin/log show --style syslog --last "$HEALTH_WINDOW" \
+            --predicate 'messageType == 17 OR messageType == 16' 2>/dev/null \
+            | sanitize_text \
+            | health_audit_analyze_syslog > "$work_tmp/syslog_parsed.tsv" || true
+    else
+        print -r -- $'META\t0\t0\t0\t0\t0' > "$work_tmp/syslog_parsed.tsv"
+    fi
+    REDACT_IDENTIFIERS="$prev_redact"
+
+    local total_faults=0 total_errors=0 unique_faults=0 unique_errors=0 sandbox_total=0
+    local meta_line
+    meta_line="$(/usr/bin/awk -F'\t' '$1=="META"{print $2"\t"$3"\t"$4"\t"$5"\t"$6; exit}' "$work_tmp/syslog_parsed.tsv" 2>/dev/null || echo "")"
+    if [[ -n "$meta_line" ]]; then
+        IFS=$'\t' read -r total_faults total_errors unique_faults unique_errors sandbox_total <<< "$meta_line"
+    fi
+    /usr/bin/awk -F'\t' '$1=="SIG"' "$work_tmp/syslog_parsed.tsv" \
+        | LC_ALL=C /usr/bin/sort -t$'\t' -k2,2nr \
+        | /usr/bin/head -n 40 > "$work_tmp/top_sigs.tsv"
+    /usr/bin/awk -F'\t' '$1=="SBX"' "$work_tmp/syslog_parsed.tsv" \
+        | LC_ALL=C /usr/bin/sort -t$'\t' -k2,2nr \
+        | /usr/bin/head -n 30 > "$work_tmp/top_sbx.tsv"
+
+    log_msg "Summarizing DiagnosticReports headers (last 7 days)..."
+    local crash_reports_7d=0 kernel_panics_7d=0
+    : > "$work_tmp/crashes_raw.tsv"
+    local diag_dir cf cf_kind cf_count=0
+    for diag_dir in "/Library/Logs/DiagnosticReports" "$REAL_HOME/Library/Logs/DiagnosticReports"; do
+        [[ -d "$diag_dir" ]] || continue
+        while IFS= read -r cf; do
+            [[ -f "$cf" && ! -L "$cf" && -r "$cf" ]] || continue
+            (( cf_count++ ))
+            (( cf_count > 100 )) && break
+            if [[ "${cf:t}" == *panic* || "${cf:t}" == *.panic ]]; then
+                cf_kind="panic"
+                (( kernel_panics_7d++ ))
+            else
+                cf_kind="crash"
+                (( crash_reports_7d++ ))
+            fi
+            /usr/bin/head -n 80 "$cf" 2>/dev/null | health_audit_parse_crash_header "$cf_kind" >> "$work_tmp/crashes_raw.tsv" || true
+        done < <(/usr/bin/find "$diag_dir" -maxdepth 2 -type f -mtime -7 \( -name '*.ips' -o -name '*.crash' -o -name '*.panic' \) 2>/dev/null | /usr/bin/head -n 100)
+    done
+    LC_ALL=C /usr/bin/awk -F'\t' 'NF==4 {c[$0]++} END {for (k in c) printf "%d\t%s\n", c[k], k}' "$work_tmp/crashes_raw.tsv" \
+        | LC_ALL=C /usr/bin/sort -t$'\t' -k1,1nr \
+        | /usr/bin/head -n 30 > "$work_tmp/top_crashes.tsv"
+
+    health_audit_collect_gpus > "$work_tmp/gpus.tsv" 2>/dev/null || : > "$work_tmp/gpus.tsv"
+    /usr/sbin/kextstat -l 2>/dev/null | LC_ALL=C /usr/bin/awk '
+        {
+            for (i = 1; i <= NF; i++) {
+                if ($i ~ /^[A-Za-z0-9_-]+\.[A-Za-z0-9._-]+$/ && $i !~ /^com\.apple\./) {
+                    bid = $i
+                    ver = (i + 1 <= NF) ? $(i + 1) : ""
+                    gsub(/[()]/, "", ver)
+                    gsub(/[^A-Za-z0-9._-]/, "", ver)
+                    if (ver == "") ver = "-"
+                    printf "%s\t%s\n", bid, ver
+                    break
+                }
+            }
+        }' | LC_ALL=C /usr/bin/sort -u | /usr/bin/head -n 40 > "$work_tmp/kexts.tsv"
+
+    local out_path="$HEALTH_OUT"
+    local model_safe stamp generated_at
+    model_safe="$(print -r -- "$real_model" | /usr/bin/tr -cd 'A-Za-z0-9._,-')"
+    [[ -z "$model_safe" ]] && model_safe="unknown-model"
+    stamp="$(/bin/date -u +%Y%m%d-%H%M%SZ)"
+    generated_at="$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+    if [[ -z "$out_path" ]]; then
+        local dest_dir="$OUT_DIR"
+        if [[ -z "$dest_dir" ]]; then
+            dest_dir="$(health_audit_dir_default)"
+        fi
+        /bin/mkdir -p "$dest_dir"
+        out_path="${dest_dir}/patchcraft-health-${model_safe}-${stamp}.json"
+    elif [[ "$out_path" != "-" ]]; then
+        /bin/mkdir -p "${out_path:h}"
+    fi
+
+    local json_tmp="$work_tmp/health_audit.json"
+    {
+        print -r -- "{"
+        print -r -- "  \"schema\": \"patchcraft.health_audit.v1\","
+        print -r -- "  \"generated_at\": \"$(json_escape "$generated_at")\","
+        print -r -- "  \"collector_version\": \"$(json_escape "$SCRIPT_VERSION")\","
+        print -r -- "  \"window\": \"$(json_escape "$HEALTH_WINDOW")\","
+        print -r -- "  \"window_hours\": ${win_hours},"
+        print -r -- "  \"host\": {"
+        print -r -- "    \"smbios_model\": \"$(json_escape "$real_model")\","
+        print -r -- "    \"board_id\": \"$(json_escape "$real_board")\","
+        print -r -- "    \"arch\": \"$(json_escape "$arch")\","
+        print -r -- "    \"cpu_brand\": \"$(json_escape "$cpu_brand")\","
+        print -r -- "    \"macos_version\": \"$(json_escape "$os_ver")\","
+        print -r -- "    \"macos_build\": \"$(json_escape "$os_build")\","
+        print -r -- "    \"darwin_release\": \"$(json_escape "$xnu_rel")\","
+        print -rn -- "    \"gpus\": ["
+        local first=1 gv gd gn
+        while IFS=$'\t' read -r gv gd gn; do
+            [[ -z "$gv" ]] && continue
+            [[ "$gn" == "-" ]] && gn=""
+            [[ $first -eq 0 ]] && print -rn -- ","
+            print -r -- ""
+            print -rn -- "      {\"vendor_id\": \"$(json_escape "$gv")\", \"device_id\": \"$(json_escape "$gd")\", \"name\": \"$(json_escape "$gn")\"}"
+            first=0
+        done < "$work_tmp/gpus.tsv"
+        [[ $first -eq 0 ]] && print -r -- "" && print -rn -- "    "
+        print -r -- "]"
+        print -r -- "  },"
+        print -r -- "  \"patcher\": {"
+        print -r -- "    \"name\": \"$(json_escape "$patcher_name")\","
+        print -r -- "    \"version\": \"$(json_escape "$patcher_ver")\","
+        print -r -- "    \"opencore_version\": \"$(json_escape "$oc_ver")\","
+        print -r -- "    \"root_patched\": ${root_patched},"
+        print -r -- "    \"root_patcher_version\": \"$(json_escape "$root_patch_ver")\","
+        print -rn -- "    \"loaded_patcher_kexts\": ["
+        first=1
+        local kbid kver
+        while IFS=$'\t' read -r kbid kver; do
+            [[ -z "$kbid" ]] && continue
+            [[ "$kver" == "-" ]] && kver=""
+            [[ $first -eq 0 ]] && print -rn -- ","
+            print -r -- ""
+            print -rn -- "      {\"bundle_id\": \"$(json_escape "$kbid")\", \"version\": \"$(json_escape "$kver")\"}"
+            first=0
+        done < "$work_tmp/kexts.tsv"
+        [[ $first -eq 0 ]] && print -r -- "" && print -rn -- "    "
+        print -r -- "]"
+        print -r -- "  },"
+        print -r -- "  \"summary\": {"
+        print -r -- "    \"total_faults\": ${total_faults},"
+        print -r -- "    \"total_errors\": ${total_errors},"
+        print -r -- "    \"unique_fault_signatures\": ${unique_faults},"
+        print -r -- "    \"unique_error_signatures\": ${unique_errors},"
+        print -r -- "    \"crash_reports_7d\": ${crash_reports_7d},"
+        print -r -- "    \"kernel_panics_7d\": ${kernel_panics_7d},"
+        print -r -- "    \"sandbox_denials\": ${sandbox_total}"
+        print -r -- "  },"
+        print -rn -- "  \"top_log_signatures\": ["
+        first=1
+        local stag scnt slvl sproc ssnd ssub stmpl ssha srate
+        while IFS=$'\t' read -r stag scnt slvl sproc ssnd ssub stmpl; do
+            [[ -z "$scnt" ]] && continue
+            [[ "$ssnd" == "-" ]] && ssnd=""
+            [[ "$ssub" == "-" ]] && ssub=""
+            ssha="$(printf '%s|%s|%s|%s|%s' "$slvl" "$sproc" "$ssnd" "$ssub" "$stmpl" | /usr/bin/shasum -a 256 | /usr/bin/awk '{print $1}')"
+            srate="$(LC_ALL=C /usr/bin/awk -v c="$scnt" -v h="$win_hours" 'BEGIN { printf "%.1f", c / h }')"
+            [[ $first -eq 0 ]] && print -rn -- ","
+            print -r -- ""
+            print -rn -- "    {\"level\": \"$(json_escape "$slvl")\", \"process\": \"$(json_escape "$sproc")\", \"sender\": \"$(json_escape "$ssnd")\", \"subsystem\": \"$(json_escape "$ssub")\", \"template\": \"$(json_escape "$stmpl")\", \"template_sha256\": \"${ssha}\", \"count\": ${scnt}, \"rate_per_hour\": ${srate}}"
+            first=0
+        done < "$work_tmp/top_sigs.tsv"
+        [[ $first -eq 0 ]] && print -r -- "" && print -rn -- "  "
+        print -r -- "],"
+        print -rn -- "  \"crashes\": ["
+        first=1
+        local ccnt ckind cproc cexc cmod
+        while IFS=$'\t' read -r ccnt ckind cproc cexc cmod; do
+            [[ -z "$ccnt" ]] && continue
+            [[ $first -eq 0 ]] && print -rn -- ","
+            print -r -- ""
+            print -rn -- "    {\"kind\": \"$(json_escape "$ckind")\", \"process\": \"$(json_escape "$cproc")\", \"exception\": \"$(json_escape "$cexc")\", \"faulting_module\": \"$(json_escape "$cmod")\", \"count\": ${ccnt}}"
+            first=0
+        done < "$work_tmp/top_crashes.tsv"
+        [[ $first -eq 0 ]] && print -r -- "" && print -rn -- "  "
+        print -r -- "],"
+        print -rn -- "  \"sandbox_denials\": ["
+        first=1
+        local xbtag xbcnt xbproc xbop xbtgt
+        while IFS=$'\t' read -r xbtag xbcnt xbproc xbop xbtgt; do
+            [[ -z "$xbcnt" ]] && continue
+            [[ $first -eq 0 ]] && print -rn -- ","
+            print -r -- ""
+            print -rn -- "    {\"process\": \"$(json_escape "$xbproc")\", \"operation\": \"$(json_escape "$xbop")\", \"target_class\": \"$(json_escape "$xbtgt")\", \"count\": ${xbcnt}}"
+            first=0
+        done < "$work_tmp/top_sbx.tsv"
+        [[ $first -eq 0 ]] && print -r -- "" && print -rn -- "  "
+        print -r -- "]"
+        print -r -- "}"
+    } > "$json_tmp"
+
+    local json_bytes
+    json_bytes="$(/usr/bin/stat -f%z "$json_tmp" 2>/dev/null || echo 0)"
+    if (( json_bytes > HEALTH_AUDIT_MAX_BYTES )); then
+        print -r -- "Health audit JSON ($json_bytes bytes) exceeded hard limit ($HEALTH_AUDIT_MAX_BYTES bytes)." >&2
+        exit 1
+    fi
+
+    if [[ "$out_path" == "-" ]]; then
+        /bin/cat "$json_tmp"
+    else
+        /bin/cp "$json_tmp" "$out_path"
+        /bin/chmod 0644 "$out_path"
+        # Retain at most 8 local audits when writing into the default scheduled health-audits directory
+        if [[ "${out_path:h}" == "$(health_audit_dir_default)" ]]; then
+            local -a old_audits=("${out_path:h}"/patchcraft-health-*.json(N.om))
+            if (( ${#old_audits[@]} > 8 )); then
+                local oi
+                for (( oi=9; oi<=${#old_audits[@]}; oi++ )); do
+                    /bin/rm -f "${old_audits[$oi]}" 2>/dev/null || true
+                done
+            fi
+        fi
+        log_msg "Health audit saved (${json_bytes} bytes): $out_path"
+        log_msg "Summary: faults=${total_faults} (${unique_faults} unique), errors=${total_errors} (${unique_errors} unique), crashes_7d=${crash_reports_7d}, panics_7d=${kernel_panics_7d}, sandbox_denials=${sandbox_total}"
+        print -r -- "OUTPUT_HEALTH_JSON: $out_path"
+        [[ -n "$PROGRESS_LOG" ]] && print -r -- "OUTPUT_HEALTH_JSON: $out_path" >> "$PROGRESS_LOG" 2>/dev/null || true
+    fi
+
+    if [[ $UPLOAD_HEALTH -eq 1 && "$out_path" != "-" ]]; then
+        if ! upload_bundle_file "$out_path" 1 "health-audit-${HEALTH_WINDOW}" "$real_model"; then
+            exit 1
+        fi
+    fi
+
+    exit 0
 }
 
 main() {
@@ -4837,6 +5527,35 @@ main() {
                 UPLOAD_KEY_ID="${2:-}"
                 shift 2
                 ;;
+            --health-audit)
+                HEALTH_AUDIT_MODE=1
+                shift
+                ;;
+            --health-window)
+                HEALTH_WINDOW="${2:-24h}"
+                shift 2
+                ;;
+            --health-out)
+                HEALTH_OUT="${2:-}"
+                shift 2
+                ;;
+            --upload-health)
+                UPLOAD_HEALTH=1
+                HEALTH_AUDIT_MODE=1
+                shift
+                ;;
+            --install-weekly-schedule)
+                HEALTH_SCHEDULE_ACTION="install"
+                shift
+                ;;
+            --uninstall-weekly-schedule)
+                HEALTH_SCHEDULE_ACTION="uninstall"
+                shift
+                ;;
+            --schedule-status)
+                HEALTH_SCHEDULE_ACTION="status"
+                shift
+                ;;
             -h|--help)
                 usage
                 exit 0
@@ -4848,6 +5567,18 @@ main() {
                 ;;
         esac
     done
+
+    if [[ -n "$HEALTH_SCHEDULE_ACTION" ]]; then
+        case "$HEALTH_SCHEDULE_ACTION" in
+            install) run_install_weekly_schedule ;;
+            uninstall) run_uninstall_weekly_schedule ;;
+            status) run_schedule_status ;;
+        esac
+    fi
+
+    if [[ $HEALTH_AUDIT_MODE -eq 1 ]]; then
+        run_health_audit
+    fi
 
     if [[ -n "$OPENCORE_LOGS_ONLY_DIR" ]]; then
         run_opencore_logs_only "$OPENCORE_LOGS_ONLY_DIR"

@@ -55,9 +55,17 @@ typedef void (^PCDCompletionHandler)(PCDDiagnosticsResult *result);
 @interface PCDDiagnosticsRunner : NSObject
 
 + (NSArray<NSString *> *)diagnosticStages;
++ (NSArray<NSString *> *)healthAuditWindows;
 + (NSString *)hostSummaryLine;
 + (NSString *)defaultOutputDirectory;
 + (NSString *)openCoreLogsDirectory;
++ (NSString *)healthAuditsDirectory;
++ (NSString *)healthSchedulePlistPath;
++ (BOOL)isWeeklyHealthScheduleInstalled;
++ (NSDictionary<NSString *, id> *)buildWeeklyHealthSchedulePlistForScriptPath:(NSString *)scriptPath
+                                                              outputDirectory:(NSString *)outputDir;
++ (BOOL)installWeeklyHealthScheduleWithError:(NSError * _Nullable * _Nullable)error;
++ (BOOL)uninstallWeeklyHealthScheduleWithError:(NSError * _Nullable * _Nullable)error;
 + (nullable NSString *)findCollectorScript;
 + (NSArray<PCDLogLocation *> *)discoverPatcherLogDirectories;
 + (NSArray<PCDTargetVolume *> *)discoverTargetVolumes;
@@ -95,6 +103,11 @@ typedef void (^PCDCompletionHandler)(PCDDiagnosticsResult *result);
 - (void)pullOpenCoreBootLogsWithElevation:(BOOL)elevate
                                    onLine:(nullable PCDOutputLineHandler)onLine
                                completion:(PCDCompletionHandler)completion;
+
+- (void)runHealthAuditWithWindow:(NSString *)window
+                 outputDirectory:(nullable NSString *)outputDirectory
+                          onLine:(nullable PCDOutputLineHandler)onLine
+                      completion:(PCDCompletionHandler)completion;
 
 @end
 

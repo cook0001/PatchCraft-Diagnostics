@@ -35,6 +35,9 @@
     NSMenuItem *sendItem = [[NSMenuItem alloc] initWithTitle:@"Send Private Logs..." action:@selector(triggerSendPrivateLogs:) keyEquivalent:@"U"];
     sendItem.target = self.mainWindowController;
     [fileMenu addItem:sendItem];
+    NSMenuItem *healthItem = [[NSMenuItem alloc] initWithTitle:@"Local Health Audit..." action:@selector(triggerHealthAudit:) keyEquivalent:@"H"];
+    healthItem.target = self.mainWindowController;
+    [fileMenu addItem:healthItem];
     NSMenuItem *pullItem = [[NSMenuItem alloc] initWithTitle:@"Pull OpenCore Logs" action:@selector(triggerPullOpenCoreLogs:) keyEquivalent:@"l"];
     pullItem.target = self.mainWindowController;
     [fileMenu addItem:pullItem];
