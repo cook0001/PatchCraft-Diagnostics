@@ -17,7 +17,8 @@
 @property (nonatomic, copy, nullable) NSString *lastAuditPath;
 @property (nonatomic, copy) NSString *lastAuditJSON;
 
-@property (nonatomic, assign, readwrite) BOOL isWorking;
+@property (nonatomic, assign) BOOL isAuditing;
+@property (nonatomic, assign) BOOL isUploading;
 @property (nonatomic, assign) BOOL isPollingAuth;
 @property (nonatomic, assign) NSInteger pollGeneration;
 
@@ -35,7 +36,7 @@
 
 @property (nonatomic, strong) NSTextField *statusLabel;
 @property (nonatomic, strong) NSProgressIndicator *progressBar;
-@property (nonatomic, strong) NSButton *copyButton;
+@property (nonatomic, strong) NSButton *copySummaryButton;
 @property (nonatomic, strong) NSButton *saveAsButton;
 @property (nonatomic, strong) NSButton *submitButton;
 @property (nonatomic, strong) NSButton *closeButton;
@@ -46,6 +47,10 @@
 
 @implementation PCDHealthAuditSheetController {
     volatile BOOL _cancelRequested;
+}
+
+- (BOOL)isWorking {
+    return self.isAuditing || self.isUploading;
 }
 
 - (instancetype)initWithRunner:(PCDDiagnosticsRunner *)runner
@@ -209,8 +214,8 @@
     self.progressBar.doubleValue = 0.0;
     self.progressBar.translatesAutoresizingMaskIntoConstraints = NO;
 
-    self.copyButton = [NSButton buttonWithTitle:@"Copy JSON" target:self action:@selector(onCopyJSON:)];
-    self.copyButton.translatesAutoresizingMaskIntoConstraints = NO;
+    self.copySummaryButton = [NSButton buttonWithTitle:@"Copy JSON" target:self action:@selector(onCopyJSON:)];
+    self.copySummaryButton.translatesAutoresizingMaskIntoConstraints = NO;
     self.saveAsButton = [NSButton buttonWithTitle:@"Save As..." target:self action:@selector(onSaveAs:)];
     self.saveAsButton.translatesAutoresizingMaskIntoConstraints = NO;
     self.submitButton = [NSButton buttonWithTitle:@"Submit Encrypted Summary" target:self action:@selector(onSubmitSummary:)];
@@ -225,7 +230,7 @@
         self.summaryLabel, scrollView,
         self.weeklyScheduleCheckbox, self.openAuditsFolderButton,
         uploadBox, self.statusLabel, self.progressBar,
-        self.copyButton, self.saveAsButton, self.submitButton, self.closeButton,
+        self.copySummaryButton, self.saveAsButton, self.submitButton, self.closeButton,
     ]) {
         [content addSubview:v];
     }
@@ -290,17 +295,17 @@
         [self.progressBar.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:pad],
         [self.progressBar.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-pad],
 
-        [self.copyButton.topAnchor constraintEqualToAnchor:self.progressBar.bottomAnchor constant:12],
-        [self.copyButton.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:pad],
-        [self.copyButton.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-pad],
+        [self.copySummaryButton.topAnchor constraintEqualToAnchor:self.progressBar.bottomAnchor constant:12],
+        [self.copySummaryButton.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:pad],
+        [self.copySummaryButton.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-pad],
 
-        [self.saveAsButton.centerYAnchor constraintEqualToAnchor:self.copyButton.centerYAnchor],
-        [self.saveAsButton.leadingAnchor constraintEqualToAnchor:self.copyButton.trailingAnchor constant:8],
+        [self.saveAsButton.centerYAnchor constraintEqualToAnchor:self.copySummaryButton.centerYAnchor],
+        [self.saveAsButton.leadingAnchor constraintEqualToAnchor:self.copySummaryButton.trailingAnchor constant:8],
 
-        [self.closeButton.centerYAnchor constraintEqualToAnchor:self.copyButton.centerYAnchor],
+        [self.closeButton.centerYAnchor constraintEqualToAnchor:self.copySummaryButton.centerYAnchor],
         [self.closeButton.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-pad],
 
-        [self.submitButton.centerYAnchor constraintEqualToAnchor:self.copyButton.centerYAnchor],
+        [self.submitButton.centerYAnchor constraintEqualToAnchor:self.copySummaryButton.centerYAnchor],
         [self.submitButton.trailingAnchor constraintEqualToAnchor:self.closeButton.leadingAnchor constant:-8],
     ]];
 }
@@ -345,14 +350,16 @@
     BOOL signedIn = (self.authSession != nil && !self.authSession.isExpired);
     BOOL serverAllows = (self.serverInfo == nil || self.serverInfo.healthAuditEnabled);
 
-    self.windowPopup.enabled = !self.isWorking;
-    self.runAuditButton.enabled = !self.isWorking;
-    self.weeklyScheduleCheckbox.enabled = !self.isWorking;
-    self.copyButton.enabled = (!self.isWorking && hasAudit);
-    self.saveAsButton.enabled = (!self.isWorking && hasAudit);
-    self.signInButton.enabled = (!self.isWorking && !self.isPollingAuth && self.uploadClient != nil && serverAllows);
-    self.submitButton.enabled = (!self.isWorking && hasAudit && signedIn && serverAllows && self.configErrorMessage.length == 0);
-    self.closeButton.title = self.isWorking ? @"Cancel" : @"Close";
+    BOOL working = self.isWorking;
+    self.windowPopup.enabled = !working;
+    self.runAuditButton.enabled = !working;
+    self.weeklyScheduleCheckbox.enabled = !working;
+    self.copySummaryButton.enabled = (!working && hasAudit);
+    self.saveAsButton.enabled = (!working && hasAudit);
+    self.signInButton.enabled = (!working && !self.isPollingAuth && self.uploadClient != nil && serverAllows);
+    self.submitButton.enabled = (!working && hasAudit && signedIn && serverAllows && self.configErrorMessage.length == 0);
+    self.closeButton.enabled = !self.isAuditing;
+    self.closeButton.title = self.isUploading ? @"Cancel" : @"Close";
 
     if (signedIn) {
         self.authStatusLabel.stringValue = [NSString stringWithFormat:@"Signed in as @%@ (ephemeral in-memory session; encrypted .pcenc v1 upload)",
@@ -417,7 +424,7 @@
         return;
     }
     NSString *win = self.windowPopup.titleOfSelectedItem ?: @"24h";
-    self.isWorking = YES;
+    self.isAuditing = YES;
     self.statusLabel.stringValue = [NSString stringWithFormat:@"Scanning local Fault/Error templates (%@) and DiagnosticReports...", win];
     self.progressBar.indeterminate = YES;
     [self.progressBar startAnimation:nil];
@@ -439,7 +446,7 @@
             }
             [strongSelf.progressBar stopAnimation:nil];
             strongSelf.progressBar.indeterminate = NO;
-            strongSelf.isWorking = NO;
+            strongSelf.isAuditing = NO;
 
             if (result.succeeded && result.bundlePaths.count > 0) {
                 NSString *jsonPath = result.bundlePaths.firstObject;
@@ -641,7 +648,7 @@
     }
 
     _cancelRequested = NO;
-    self.isWorking = YES;
+    self.isUploading = YES;
     self.progressBar.indeterminate = NO;
     self.progressBar.doubleValue = 5.0;
     self.statusLabel.stringValue = @"Encrypting health audit locally (.pcenc v1)...";
@@ -679,7 +686,7 @@
                 if (!strongSelf) {
                     return;
                 }
-                strongSelf.isWorking = NO;
+                strongSelf.isUploading = NO;
                 strongSelf.progressBar.doubleValue = 0.0;
                 strongSelf.statusLabel.stringValue = encErr.localizedDescription ?: @"Encryption failed.";
                 [strongSelf updateControlsState];
@@ -694,7 +701,7 @@
                 if (!strongSelf) {
                     return;
                 }
-                strongSelf.isWorking = NO;
+                strongSelf.isUploading = NO;
                 strongSelf.progressBar.doubleValue = 0.0;
                 strongSelf.statusLabel.stringValue = [NSString stringWithFormat:@"Encrypted health audit (%llu bytes) exceeds %llu byte cap.", enc.envelopeBytes, maxBytes];
                 [strongSelf updateControlsState];
@@ -738,7 +745,7 @@
                 if (!strongSelf) {
                     return;
                 }
-                strongSelf.isWorking = NO;
+                strongSelf.isUploading = NO;
                 if (completion && !upErr) {
                     strongSelf.progressBar.doubleValue = 100.0;
                     strongSelf.statusLabel.stringValue = [NSString stringWithFormat:@"Submitted encrypted health audit (%@).", completion.referenceID];
@@ -757,7 +764,10 @@
 
 - (void)onClose:(id)sender {
     (void)sender;
-    if (self.isWorking) {
+    if (self.isAuditing) {
+        return;
+    }
+    if (self.isUploading) {
         _cancelRequested = YES;
         self.statusLabel.stringValue = @"Cancelling...";
         return;
