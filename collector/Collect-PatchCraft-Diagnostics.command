@@ -1645,6 +1645,112 @@ chunk_unified_full_log() {
     return 1
 }
 
+# Extract the GPT partition UUID from OpenCore's UEFI Device Path boot-path NVRAM value
+# (e.g. .../HD(4,GPT,142F7946-FC08-48B2-9474-D8D3EDC48752,0xE8F6600,0x11D00)/EFI\OC\OpenCore.efi).
+extract_boot_path_gpt_uuid() {
+    local raw_path="$1"
+    [[ -n "$raw_path" ]] || return 1
+    local uuid
+    uuid="$(print -r -- "$raw_path" | LC_ALL=C /usr/bin/awk '
+        BEGIN {
+            h4 = "[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]"
+            h8 = h4 h4
+            h12 = h4 h4 h4
+            pat = "[Hh][Dd]\\([0-9]+,[Gg][Pp][Tt]," h8 "-" h4 "-" h4 "-" h4 "-" h12 "[,)]"
+        }
+        {
+            if (match($0, pat)) {
+                seg = substr($0, RSTART, RLENGTH)
+                sub(/^[Hh][Dd]\([0-9]+,[Gg][Pp][Tt],/, "", seg)
+                sub(/[,)]$/, "", seg)
+                print toupper(seg)
+                exit
+            }
+        }
+    ')"
+    [[ -n "$uuid" ]] || return 1
+    print -r -- "$uuid"
+}
+
+# Match a GPT partition UUID to its BSD slice (diskXsY) from `ioreg -r -c IOMedia` output.
+parse_ioreg_iomedia_uuid_to_bsd() {
+    local target_uuid="$1"
+    [[ -n "$target_uuid" ]] || return 1
+    LC_ALL=C /usr/bin/awk -v raw_target="$target_uuid" '
+        BEGIN {
+            target = toupper(raw_target)
+            found = 0
+        }
+        function flush_node() {
+            if (bsd ~ /^disk[0-9]+s[0-9]+$/ && toupper(uuid) == target) {
+                print bsd
+                found = 1
+            }
+            bsd = ""
+            uuid = ""
+        }
+        /^[[:space:]|]*\+-o / {
+            flush_node()
+            if (found) exit
+        }
+        /^[[:space:]|]*"BSD Name"[[:space:]]*=[[:space:]]*"[^"]+"/ {
+            line = $0
+            sub(/.*"BSD Name"[[:space:]]*=[[:space:]]*"/, "", line)
+            sub(/".*/, "", line)
+            bsd = line
+        }
+        /^[[:space:]|]*"UUID"[[:space:]]*=[[:space:]]*"[^"]+"/ {
+            line = $0
+            sub(/.*"UUID"[[:space:]]*=[[:space:]]*"/, "", line)
+            sub(/".*/, "", line)
+            uuid = line
+        }
+        END {
+            if (!found) flush_node()
+        }
+    '
+}
+
+# Resolve a GPT partition UUID to a strict BSD partition slice identifier (diskXsY).
+resolve_boot_path_device() {
+    local uuid="$1"
+    [[ -n "$uuid" ]] || return 1
+    local dev="" info=""
+    info="$(/usr/sbin/diskutil info "$uuid" 2>/dev/null || true)"
+    if [[ -n "$info" ]]; then
+        dev="$(print -r -- "$info" | LC_ALL=C /usr/bin/awk -F': *' '/^[[:space:]]*Device Identifier:/ {v = $2; gsub(/[[:space:]]+$/, "", v); print v; exit}')"
+    fi
+    if [[ ! "$dev" =~ '^disk[0-9]+s[0-9]+$' ]]; then
+        dev="$(/usr/sbin/ioreg -r -c IOMedia 2>/dev/null | parse_ioreg_iomedia_uuid_to_bsd "$uuid" || true)"
+    fi
+    [[ "$dev" =~ '^disk[0-9]+s[0-9]+$' ]] || return 1
+    print -r -- "$dev"
+}
+
+# Guard read-only mounting of non-ESP boot-path partitions: allow FAT/ExFAT/HFS/EFI
+# bootable filesystems and refuse APFS containers, NTFS, Recovery, or raw reserved slices.
+is_safe_boot_path_disk_info() {
+    local info="$1"
+    [[ -n "$info" ]] || return 1
+    print -r -- "$info" | LC_ALL=C /usr/bin/awk -F': *' '
+        /^[[:space:]]*Partition Type:/ { v = $2; gsub(/[[:space:]]+$/, "", v); ptype = tolower(v) }
+        /^[[:space:]]*File System Personality:/ { v = $2; gsub(/[[:space:]]+$/, "", v); fs = tolower(v) }
+        /^[[:space:]]*Type \(Bundle\):/ { v = $2; gsub(/[[:space:]]+$/, "", v); bundle = tolower(v) }
+        END {
+            if (ptype ~ /^apple_apfs/ || ptype == "apple_corestorage" || ptype ~ /^apple_raid/ || ptype == "microsoft reserved" || ptype == "windows recovery") {
+                exit 1
+            }
+            if (fs ~ /apfs/ || fs ~ /ntfs/ || bundle == "apfs" || bundle ~ /ntfs/) {
+                exit 1
+            }
+            if (ptype == "efi" || ptype == "apple_hfs" || bundle == "msdos" || bundle == "exfat" || bundle == "hfs" || fs ~ /fat/ || fs ~ /ms-dos/ || fs ~ /hfs/) {
+                exit 0
+            }
+            exit 1
+        }
+    '
+}
+
 # Read-only root helper invoked once via osascript or sudo when user approves elevation.
 run_privileged_helper() {
     local priv_dir="$1"
@@ -1685,9 +1791,11 @@ run_privileged_helper() {
     local -a efi_devs
     efi_devs=(${(f)"$(/usr/sbin/diskutil list 2>/dev/null | LC_ALL=C /usr/bin/awk '/^[[:space:]]*[0-9]+:[[:space:]]+EFI[[:space:]]/ {print $NF}')"})
 
+    typeset -A seen_efi_devs
     local dev info mounted mpoint tmp_mp disk_tag
     for dev in "${efi_devs[@]}"; do
         [[ "$dev" == disk* ]] || continue
+        seen_efi_devs[$dev]=1
         info="$(/usr/sbin/diskutil info "$dev" 2>/dev/null || true)"
         mounted="$(print -r -- "$info" | LC_ALL=C /usr/bin/awk -F': *' '/Mounted:/ {print $2; exit}')"
         mpoint="$(print -r -- "$info" | LC_ALL=C /usr/bin/awk -F': *' '/Mount Point:/ {print $2; exit}')"
@@ -1722,6 +1830,56 @@ run_privileged_helper() {
             fi
         fi
     done
+
+    # Also inspect the booted OpenCore partition from NVRAM boot-path when OpenCore is
+    # installed on a non-ESP partition (e.g. a dedicated FAT32 Microsoft Basic Data slice).
+    local boot_path boot_uuid boot_dev
+    boot_path="$(nvram_get_clean "${PATCHER_NVRAM_GUID}:boot-path" || true)"
+    if boot_uuid="$(extract_boot_path_gpt_uuid "$boot_path")"; then
+        boot_dev="$(resolve_boot_path_device "$boot_uuid" || true)"
+        if [[ -z "$boot_dev" ]]; then
+            print -r -- "Booted OpenCore partition (boot-path GPT UUID ${boot_uuid}): device not resolved" >> "$disc_log"
+        elif [[ -n "${seen_efi_devs[$boot_dev]:-}" ]]; then
+            print -r -- "${boot_dev} (boot-path): already inspected in EFI pass" >> "$disc_log"
+        else
+            seen_efi_devs[$boot_dev]=1
+            info="$(/usr/sbin/diskutil info "$boot_dev" 2>/dev/null || true)"
+            mounted="$(print -r -- "$info" | LC_ALL=C /usr/bin/awk -F': *' '/Mounted:/ {print $2; exit}')"
+            mpoint="$(print -r -- "$info" | LC_ALL=C /usr/bin/awk -F': *' '/Mount Point:/ {print $2; exit}')"
+            disk_tag=""
+            if query_disk_metadata "$boot_dev" && [[ -n "$EFI_META_TAG" ]]; then
+                disk_tag=" [${EFI_META_TAG}]"
+            fi
+
+            if [[ "$mounted" == "Yes" && -n "$mpoint" && -d "$mpoint" ]]; then
+                print -r -- "${boot_dev}${disk_tag} (boot-path): already mounted at $mpoint" >> "$disc_log"
+                if capture_efi_tree_from "$mpoint" "boot_${boot_dev}" "$priv_dir/efi" "$boot_dev"; then
+                    print -r -- "  -> captured EFI/OpenCore data" >> "$disc_log"
+                else
+                    print -r -- "  -> no EFI/OC or OpenCore logs present" >> "$disc_log"
+                fi
+            elif is_safe_boot_path_disk_info "$info"; then
+                tmp_mp="$mnt_root/boot_${boot_dev}"
+                /bin/mkdir -p "$tmp_mp"
+                if /usr/sbin/diskutil mount readOnly nobrowse -mountPoint "$tmp_mp" "$boot_dev" >/dev/null 2>&1; then
+                    temp_mounts+=("$tmp_mp")
+                    print -r -- "${boot_dev}${disk_tag} (boot-path): temporarily mounted read-only (nobrowse)" >> "$disc_log"
+                    if capture_efi_tree_from "$tmp_mp" "boot_${boot_dev}" "$priv_dir/efi" "$boot_dev"; then
+                        print -r -- "  -> captured EFI/OpenCore data" >> "$disc_log"
+                    else
+                        print -r -- "  -> no EFI/OC or OpenCore logs present" >> "$disc_log"
+                    fi
+                    /usr/sbin/diskutil unmount "$tmp_mp" >/dev/null 2>&1 || /usr/sbin/diskutil unmount force "$tmp_mp" >/dev/null 2>&1 || true
+                    /bin/rmdir "$tmp_mp" 2>/dev/null || true
+                else
+                    print -r -- "${boot_dev}${disk_tag} (boot-path): failed to mount read-only" >> "$disc_log"
+                    /bin/rmdir "$tmp_mp" 2>/dev/null || true
+                fi
+            else
+                print -r -- "${boot_dev}${disk_tag} (boot-path): skipped read-only mount (unsupported filesystem)" >> "$disc_log"
+            fi
+        fi
+    fi
 
     local lf
     for lf in /private/var/log/install.log /private/var/log/system.log /private/var/log/wifi.log /private/var/log/fsck_apfs.log /private/var/log/fsck_hfs.log /private/var/log/kernel.log; do
@@ -2770,6 +2928,7 @@ collect_efi() {
             /bin/cp -R "$subdir" "$STAGE_DIR/efi/${subdir:t}" 2>/dev/null || true
             dev_name="${subdir:t}"
             dev_name="${dev_name#esp_}"
+            dev_name="${dev_name#boot_}"
             captured_devs[$dev_name]=1
             [[ -f "$subdir/inventory.txt" ]] && ((EFI_COUNT++))
             for ocl in "$subdir"/opencore-*.txt "$subdir"/Lilu_*.txt; do
@@ -2780,9 +2939,17 @@ collect_efi() {
     if [[ -f "$WORK_DIR/privileged/efi_discovery.txt" ]]; then
         sanitize_text < "$WORK_DIR/privileged/efi_discovery.txt" > "$STAGE_DIR/efi/efi_discovery.txt"
     else
+        local unpriv_bp unpriv_uuid unpriv_dev
+        unpriv_bp="$(nvram_get_clean "${PATCHER_NVRAM_GUID}:boot-path" || true)"
+        unpriv_uuid="$(extract_boot_path_gpt_uuid "$unpriv_bp" || true)"
+        unpriv_dev=""
+        [[ -n "$unpriv_uuid" ]] && unpriv_dev="$(resolve_boot_path_device "$unpriv_uuid" || true)"
         {
             print -r -- "Admin elevation not active; scanning already-mounted volumes and --efi paths only."
             /usr/sbin/diskutil list 2>/dev/null | /usr/bin/grep -E "EFI" || true
+            if [[ -n "$unpriv_dev" ]]; then
+                print -r -- "Booted OpenCore partition (boot-path): ${unpriv_dev} (requires admin elevation if unmounted)"
+            fi
         } > "$STAGE_DIR/efi/efi_discovery.txt"
     fi
 
