@@ -11,7 +11,14 @@ static NSString * const kPCDUploadEnvKeyID = @"PATCHCRAFT_UPLOAD_KEY_ID";
 
 static NSString * const kPCDDeepLinkScheme = @"patchcraft-diag";
 static NSString * const kPCDDeepLinkHostSendLogs = @"send-logs";
+static NSString * const kPCDDeepLinkHostHealthAudit = @"health-audit";
+
+static NSString * const kPCDHealthAuditContentType = @"application/vnd.patchcraft.health-audit+json";
+static NSString * const kPCDHealthScheduleLabel = @"dev.patchcraft.diagnostics.health";
 
 static const unsigned long long kPCDDefaultChunkSizeBytes = 16ULL * 1024ULL * 1024ULL;
 static const unsigned long long kPCDDefaultMaxUploadBytes = 262144000ULL;
+static const unsigned long long kPCDDefaultHealthAuditMaxBytes = 262144ULL;
+static const NSInteger kPCDDefaultHealthAuditWeeklyUploads = 2;
+static const NSInteger kPCDDefaultHealthAuditRetentionDays = 30;
 static const NSInteger kPCDDefaultRetentionDays = 14;

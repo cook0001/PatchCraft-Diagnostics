@@ -29,6 +29,11 @@ Useful CLI flags:
 - `--upload --upload-url https://github.com/owner/repo/issues/123` — encrypt locally (`.pcenc` v1) and upload privately via GitHub Device Flow (forces `--no-split`; requires macOS 11+ LibreSSL in CLI mode; use the macOS app on 10.13–10.15).
 - `--upload-code PCUP-XXXX-YYYY` — upload privately using a maintainer-issued one-time code for Discord or private troubleshooting without a public GitHub issue.
 - `--upload-file /path/to/bundle.zip` — encrypt and upload an existing `.zip` bundle (for example, one captured offline in Recovery Terminal onto a USB drive).
+- `--health-audit` — run a fast, unprivileged local health audit producing a small, PII-free `patchcraft.health_audit.v1` JSON summary (hardware/patcher fingerprint, top normalized `Fault`/`Error` template counts, 7-day `DiagnosticReports` crash/panic headers, and allowlisted sandbox denial counts; zero raw logs).
+- `--health-window 1h|6h|24h|7d` — unified log window for `--health-audit` (default: `24h`).
+- `--health-out PATH` — write health audit JSON to an exact path (or `-` for stdout).
+- `--upload-health` — encrypt (`.pcenc` v1) and submit the reviewed health audit JSON to the volunteer `health_audit` lane via GitHub Device Flow.
+- `--install-weekly-schedule` / `--uninstall-weekly-schedule` / `--schedule-status` — opt-in user `LaunchAgent` (Sundays 10:00, unprivileged, local only; keeps last 8 reports in `~/Library/Logs/PatchCraft/Diagnostics/health-audits/`, never uploads automatically).
 
 ### macOS Recovery Terminal
 

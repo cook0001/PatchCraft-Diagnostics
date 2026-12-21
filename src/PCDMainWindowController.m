@@ -1,5 +1,6 @@
 #import "PCDMainWindowController.h"
 #import "PCDDiagnosticsRunner.h"
+#import "PCDHealthAuditSheetController.h"
 #import "PCDSendLogsSheetController.h"
 #import "PCDUploadClient.h"
 
@@ -12,6 +13,7 @@
 @property (nonatomic, copy) NSArray<NSString *> *lastBundlePaths;
 @property (nonatomic, strong, nullable) PCDDeviceAuthSession *inMemoryUploadSession;
 @property (nonatomic, strong, nullable) PCDSendLogsSheetController *activeSendSheet;
+@property (nonatomic, strong, nullable) PCDHealthAuditSheetController *activeHealthSheet;
 @property (nonatomic, assign, readwrite) BOOL isBusy;
 
 @property (nonatomic, strong) NSPopUpButton *stagePopup;
@@ -76,12 +78,18 @@
 
 - (BOOL)windowShouldClose:(NSWindow *)sender {
     (void)sender;
-    if (!self.isBusy && !self.activeSendSheet.isWorking) {
+    if (!self.isBusy && !self.activeSendSheet.isWorking && !self.activeHealthSheet.isWorking) {
         return YES;
     }
     NSAlert *alert = [[NSAlert alloc] init];
     alert.alertStyle = NSAlertStyleInformational;
-    alert.messageText = self.activeSendSheet.isWorking ? @"Private Upload In Progress" : @"Diagnostics Collection In Progress";
+    if (self.activeSendSheet.isWorking) {
+        alert.messageText = @"Private Upload In Progress";
+    } else if (self.activeHealthSheet.isWorking) {
+        alert.messageText = @"Health Audit In Progress";
+    } else {
+        alert.messageText = @"Diagnostics Collection In Progress";
+    }
     alert.informativeText = @"Please wait for the current task to finish (or cancel it) before closing the window.";
     [alert addButtonWithTitle:@"OK"];
     [alert runModal];
@@ -350,6 +358,13 @@
     [self.logsMenuButton removeAllItems];
     [self.logsMenuButton addItemWithTitle:@"Logs & Tools"];
 
+    NSMenuItem *healthItem = [[NSMenuItem alloc] initWithTitle:@"Local Health Audit..."
+                                                        action:@selector(triggerHealthAudit:)
+                                                 keyEquivalent:@""];
+    healthItem.target = self;
+    [self.logsMenuButton.menu addItem:healthItem];
+    [self.logsMenuButton.menu addItem:[NSMenuItem separatorItem]];
+
     for (PCDLogLocation *loc in [PCDDiagnosticsRunner discoverPatcherLogDirectories]) {
         NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:loc.label
                                                       action:@selector(onOpenLogLocation:)
@@ -605,7 +620,7 @@
 }
 
 - (void)presentSendPrivateLogsSheetWithPrefilledTarget:(nullable PCDUploadTarget *)prefilledTarget {
-    if (self.isBusy || self.activeSendSheet != nil) {
+    if (self.isBusy || self.activeSendSheet != nil || self.activeHealthSheet != nil) {
         return;
     }
     PCDDiagnosticsOptions *snapshot = [self buildCurrentOptionsForSingleArchive:NO];
@@ -660,6 +675,31 @@
     [self presentSendPrivateLogsSheetWithPrefilledTarget:nil];
 }
 
+- (void)presentHealthAuditSheetWithPrefilledRepo:(nullable NSString *)prefilledRepo {
+    if (self.isBusy || self.activeSendSheet != nil || self.activeHealthSheet != nil) {
+        return;
+    }
+    PCDHealthAuditSheetController *sheet = [[PCDHealthAuditSheetController alloc] initWithRunner:self.runner
+                                                                                 existingSession:self.inMemoryUploadSession
+                                                                                   prefilledRepo:prefilledRepo];
+    __weak typeof(self) weakSelf = self;
+    sheet.onAuthSessionChanged = ^(PCDDeviceAuthSession * _Nullable session) {
+        weakSelf.inMemoryUploadSession = session;
+    };
+    sheet.onOutputLogLine = ^(NSString *line) {
+        [weakSelf appendOutputLine:line];
+    };
+    self.activeHealthSheet = sheet;
+    [sheet beginSheetModalForWindow:self.window completion:^{
+        weakSelf.activeHealthSheet = nil;
+    }];
+}
+
+- (void)triggerHealthAudit:(id)sender {
+    (void)sender;
+    [self presentHealthAuditSheetWithPrefilledRepo:nil];
+}
+
 - (void)handleDeepLinkURL:(NSURL *)url {
     NSError *err = nil;
     PCDUploadTarget *target = [PCDUploadTarget parseDeepLinkURL:url error:&err];
@@ -672,6 +712,10 @@
         alert.informativeText = err.localizedDescription ?: @"The opened patchcraft-diag:// URL could not be validated.";
         [alert addButtonWithTitle:@"OK"];
         [alert runModal];
+        return;
+    }
+    if (target.type == PCDUploadTargetTypeHealthAudit) {
+        [self presentHealthAuditSheetWithPrefilledRepo:target.repo];
         return;
     }
     [self presentSendPrivateLogsSheetWithPrefilledTarget:target];

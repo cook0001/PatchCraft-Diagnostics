@@ -7,6 +7,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (instancetype)init;
 - (void)triggerCollectDiagnostics:(nullable id)sender;
 - (void)triggerSendPrivateLogs:(nullable id)sender;
+- (void)triggerHealthAudit:(nullable id)sender;
 - (void)triggerPullOpenCoreLogs:(nullable id)sender;
 - (void)triggerExportRecoveryScript:(nullable id)sender;
 - (void)onRefreshVolumes:(nullable id)sender;

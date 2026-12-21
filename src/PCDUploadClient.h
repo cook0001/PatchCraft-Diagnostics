@@ -7,6 +7,7 @@ extern NSErrorDomain const PCDUploadErrorDomain;
 typedef NS_ENUM(NSInteger, PCDUploadTargetType) {
     PCDUploadTargetTypeGitHubIssue = 0,
     PCDUploadTargetTypeUploadCode = 1,
+    PCDUploadTargetTypeHealthAudit = 2,
 };
 
 @interface PCDUploadTarget : NSObject
@@ -19,6 +20,8 @@ typedef NS_ENUM(NSInteger, PCDUploadTargetType) {
 + (BOOL)isValidUploadCode:(NSString *)code;
 + (nullable PCDUploadTarget *)gitHubTargetWithRepo:(NSString *)repo issueNumber:(NSInteger)issueNumber error:(NSError * _Nullable * _Nullable)error;
 + (nullable PCDUploadTarget *)uploadCodeTargetWithCode:(NSString *)code error:(NSError * _Nullable * _Nullable)error;
++ (PCDUploadTarget *)healthAuditTarget;
++ (nullable PCDUploadTarget *)healthAuditTargetWithRepo:(nullable NSString *)repo error:(NSError * _Nullable * _Nullable)error;
 + (nullable PCDUploadTarget *)parseGitHubIssueInput:(NSString *)input error:(NSError * _Nullable * _Nullable)error;
 + (nullable PCDUploadTarget *)parseDeepLinkURL:(NSURL *)url error:(NSError * _Nullable * _Nullable)error;
 @end
@@ -35,6 +38,10 @@ typedef NS_ENUM(NSInteger, PCDUploadTargetType) {
 @property (nonatomic, assign) NSInteger retentionDays;
 @property (nonatomic, copy) NSArray<NSString *> *acceptedKeyIDs;
 @property (nonatomic, copy) NSArray<PCDUploadRepoInfo *> *repos;
+@property (nonatomic, assign) BOOL healthAuditEnabled;
+@property (nonatomic, assign) unsigned long long healthAuditMaxBytes;
+@property (nonatomic, assign) NSInteger healthAuditWeeklyUploads;
+@property (nonatomic, assign) NSInteger healthAuditRetentionDays;
 @end
 
 @interface PCDDeviceAuthChallenge : NSObject
