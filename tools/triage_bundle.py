@@ -50,20 +50,23 @@ SENSITIVE_CONFIG_KEYS = (
     ("NVRAM", "Add", "4D1FDA02-38C7-4A6A-9CC6-4BCCA8B30102", "BridgePatcher-Spoofed-MLB"),
 )
 
-PERSONAL_AUDIT_RULES = {"mac_address", "email", "user_home_path"}
+PERSONAL_AUDIT_RULES = {"mac_address", "email", "user_home_path", "escaped_user_home_path", "console_session_user"}
 
 REDACTION_AUDIT_PATTERNS = [
     ("serial_number", re.compile(r"Serial Number(?: \(system\))?:\s*(?!\[REDACTED\])[A-Z0-9]{8,16}\b")),
     ("spoofed_serial", re.compile(r"(?:OCLP|BridgePatcher)-Spoofed-(?:SN|MLB)\s*[:=\t]\s*(?!\[REDACTED\])[A-Za-z0-9]{6,}")),  # branding: keep - legacy NVRAM key
-    ("hardware_uuid", re.compile(r"(?:Hardware UUID|Provisioning UDID|Platform UUID):\s*(?!\[REDACTED\])[0-9A-Fa-f-]{32,}")),
+    ("hardware_uuid", re.compile(r"(?:Hardware UUID|Provisioning UDID|Platform UUID|kern\.uuid):\s*(?!\[REDACTED\])[0-9A-Fa-f-]{32,}")),
+    ("previous_system_uuid", re.compile(r"(?:previous-system-uuid\s*[:=\t]\s*(?!\[REDACTED\])[0-9A-Fa-f-]{16,}|<key>previous-system-uuid</key>\s*<data>(?=[^<]*[A-Za-z0-9+/=]{8})[^<]+</data>)")),
     ("ioplatform_serial", re.compile(r"<key>IOPlatformSerialNumber</key>\s*<string>(?!\[REDACTED\])[^<]+</string>")),
     ("ioplatform_uuid", re.compile(r"<key>IOPlatformUUID</key>\s*<string>(?!\[REDACTED\])[^<]+</string>")),
     ("custom_serial", re.compile(r"<key>custom_(?:serial_number|board_serial_number)</key>\s*<string>(?!\[REDACTED\])[^<]+</string>")),
+    ("console_session_user", re.compile(r"<key>(?:kCGSS?ession(?:Long)?UserNameKey|CGSSessionUniqueSessionUUID)</key>\s*<string>(?!\[REDACTED\])[^<]+</string>")),
     ("ioreg_mlb_rom", re.compile(r'"(?:MLB|ROM|SystemUUID|SystemID)"\s*=\s*<(?!\[REDACTED\])[0-9A-Fa-f ]+>')),
     ("ap_ecid", re.compile(r"(?:ApECID|\"ap-ecid\")\s*[:=\t]\s*(?!\[REDACTED\]|present\b|\(not set\)|<data></data>)[0-9A-Fa-f<]{6,}")),
     ("mac_address", re.compile(r"\b(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\b")),
     ("email", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9][A-Za-z0-9-]*\.[A-Za-z0-9.-]*[A-Za-z]{2,}\b")),
     ("user_home_path", re.compile(r"/Users/(?!Shared\b|\[REDACTED\]|Deleted\b)[A-Za-z0-9._-]+")),
+    ("escaped_user_home_path", re.compile(r"(?:\\134|\\)/Users(?:\\134|\\)/(?!Shared\b|\[REDACTED\]|Deleted\b)[A-Za-z0-9._-]+")),
 ]
 
 PATCHER_ERROR_RE = re.compile(
