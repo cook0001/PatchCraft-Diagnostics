@@ -124,12 +124,44 @@ STAGE_DIR=""
 BUNDLE_NAME=""
 LOG_FILE=""
 REAL_USER="${SUDO_USER:-${USER:-$(/usr/bin/id -un 2>/dev/null || echo "")}}"
+if [[ -z "$REAL_USER" || "$REAL_USER" == "root" ]]; then
+    _console_user="$(/usr/bin/stat -f %Su /dev/console 2>/dev/null || echo "")"
+    if [[ -n "$_console_user" && "$_console_user" != "root" && "$_console_user" != "loginwindow" && "$_console_user" != "_mbsetupuser" ]]; then
+        REAL_USER="$_console_user"
+    fi
+fi
 REAL_HOME="$HOME"
-LOCAL_HOST="$(/usr/sbin/scutil --get LocalHostName 2>/dev/null || echo "")"
-if [[ -n "${SUDO_USER:-}" && "$SUDO_USER" != "root" ]]; then
-    _sudo_home="$(/usr/bin/dscl . -read "/Users/$SUDO_USER" NFSHomeDirectory 2>/dev/null | LC_ALL=C /usr/bin/awk '{print $2}')"
+if [[ -n "$REAL_USER" && "$REAL_USER" != "root" && ( -n "${SUDO_USER:-}" || "$REAL_HOME" == "/var/root" || "$REAL_HOME" == "/" ) ]]; then
+    _sudo_home="$(/usr/bin/dscl . -read "/Users/$REAL_USER" NFSHomeDirectory 2>/dev/null | LC_ALL=C /usr/bin/awk '{print $2}')"
     [[ -n "$_sudo_home" && -d "$_sudo_home" ]] && REAL_HOME="$_sudo_home"
 fi
+
+resolve_real_full_name() {
+    REAL_FULL_NAME=""
+    if [[ -n "$REAL_USER" && "$REAL_USER" != "root" && "$REAL_USER" != "Shared" ]]; then
+        REAL_FULL_NAME="$(/usr/bin/dscl . -read "/Users/$REAL_USER" RealName 2>/dev/null | LC_ALL=C /usr/bin/awk '
+            /^RealName:[[:space:]]*$/ { if (getline > 0) { sub(/^[[:space:]]+/, ""); print }; exit }
+            /^RealName:[[:space:]]+/ { sub(/^RealName:[[:space:]]+/, ""); print; exit }
+        ' || echo "")"
+    fi
+}
+
+LOCAL_HOST="$(/usr/sbin/scutil --get LocalHostName 2>/dev/null || echo "")"
+COMPUTER_NAME="$(/usr/sbin/scutil --get ComputerName 2>/dev/null || echo "")"
+HOST_NAME="$(/usr/sbin/scutil --get HostName 2>/dev/null || echo "")"
+FQDN_HOST="$(/bin/hostname -f 2>/dev/null || /bin/hostname 2>/dev/null || echo "")"
+if [[ -z "$HOST_NAME" ]]; then
+    HOST_NAME="$FQDN_HOST"
+fi
+SHORT_HOST="$(/bin/hostname -s 2>/dev/null || echo "")"
+if [[ -z "$SHORT_HOST" ]]; then
+    SHORT_HOST="${HOST_NAME%%.*}"
+fi
+_platform_ioreg="$(/usr/sbin/ioreg -rd1 -c IOPlatformExpertDevice 2>/dev/null || echo "")"
+HOST_HW_UUID="$(print -r -- "$_platform_ioreg" | LC_ALL=C /usr/bin/awk -F'"' '/"IOPlatformUUID"/ {print $4; exit}' || echo "")"
+HOST_SERIAL="$(print -r -- "$_platform_ioreg" | LC_ALL=C /usr/bin/awk -F'"' '/"IOPlatformSerialNumber"/ {print $4; exit}' || echo "")"
+unset _platform_ioreg _console_user _sudo_home
+resolve_real_full_name
 
 usage() {
     cat <<'EOF'
@@ -255,43 +287,140 @@ plist_read_key() {
 # Single-pass BSD awk redactor compatible with macOS 10.13-26 (avoids {m,n} interval quantifiers).
 # Preserves /Users/Shared while scrubbing real home directories and personal identifiers.
 sanitize_text() {
-    LC_ALL=C /usr/bin/awk -v ruser="$REAL_USER" -v lhost="$LOCAL_HOST" -v redact_ids="$REDACT_IDENTIFIERS" '
-    function replace_fixed(s, needle, repl,    out, pos, nlen) {
-        nlen = length(needle)
+    LC_ALL=C \
+        PCD_RUSER="$REAL_USER" \
+        PCD_RNAME="$REAL_FULL_NAME" \
+        PCD_LHOST="$LOCAL_HOST" \
+        PCD_HNAME="$HOST_NAME" \
+        PCD_FQDN="$FQDN_HOST" \
+        PCD_SHOST="$SHORT_HOST" \
+        PCD_CNAME="$COMPUTER_NAME" \
+        PCD_HW_UUID="$HOST_HW_UUID" \
+        PCD_HW_SERIAL="$HOST_SERIAL" \
+        PCD_REDACT_IDS="$REDACT_IDENTIFIERS" \
+        /usr/bin/awk '
+    function replace_fixed_ci(s, low_n, repl,    out, low_s, pos, nlen) {
+        nlen = length(low_n)
         if (nlen == 0) return s
+        low_s = tolower(s)
+        if (index(low_s, low_n) == 0) return s
         out = ""
-        while ((pos = index(s, needle)) > 0) {
+        while ((pos = index(low_s, low_n)) > 0) {
             out = out substr(s, 1, pos - 1) repl
             s = substr(s, pos + nlen)
+            low_s = substr(low_s, pos + nlen)
         }
         return out s
     }
-    function redact_users(s,    out, m) {
+    function is_ident_char(ch) {
+        return (ch != "" && ch ~ /^[A-Za-z0-9_-]$/)
+    }
+    function replace_token_ci(s, low_n, repl,    out, low_s, pos, nlen, prev_c, next_c) {
+        nlen = length(low_n)
+        if (nlen == 0) return s
+        low_s = tolower(s)
+        if (index(low_s, low_n) == 0) return s
         out = ""
-        while (match(s, /\/Users\/[^\/[:space:]\047"`,;<>()\\]+/)) {
+        while ((pos = index(low_s, low_n)) > 0) {
+            prev_c = (pos > 1) ? substr(s, pos - 1, 1) : ((length(out) > 0) ? substr(out, length(out), 1) : "")
+            next_c = (pos + nlen <= length(s)) ? substr(s, pos + nlen, 1) : ""
+            if (!is_ident_char(prev_c) && !is_ident_char(next_c)) {
+                out = out substr(s, 1, pos - 1) repl
+            } else {
+                out = out substr(s, 1, pos + nlen - 1)
+            }
+            s = substr(s, pos + nlen)
+            low_s = substr(low_s, pos + nlen)
+        }
+        return out s
+    }
+    function is_generic_host(h) {
+        return (length(h) < 4 || h == "localhost" || h == "localhost.localdomain" || h == "macbook" || h == "macbook-pro" || h == "macbook-air" || h == "imac" || h == "macmini" || h == "mac-mini" || h == "macpro" || h == "mac-pro")
+    }
+    function is_generic_user(u) {
+        return (length(u) < 3 || u == "root" || u == "shared" || u == "user" || u == "admin" || u == "guest" || u == "system" || u == "apple" || u == "daemon" || u == "nobody" || u == "staff" || u == "wheel" || u == "local" || u == "macos" || u == "test" || u == "default" || u == "mobile" || u == "kernel" || u == "window" || u == "metal" || u == "driver" || u == "server" || u == "client" || u == "helper" || u == "agent" || u == "config" || u == "debug" || u == "error" || u == "login" || u == "update" || u == "install" || u == "boot" || u == "disk" || u == "volume" || u == "audio" || u == "video" || u == "network" || u == "wifi" || u == "screen" || u == "display" || u == "memory" || u == "power" || u == "sleep")
+    }
+    function redact_users_with_prefix(s, pat, prefix,    out, m, uname) {
+        out = ""
+        while (match(s, pat)) {
             out = out substr(s, 1, RSTART - 1)
             m = substr(s, RSTART, RLENGTH)
-            if (m == "/Users/Shared" || m == "/Users/[REDACTED]" || m == "/Users/Deleted") {
+            uname = substr(m, length(prefix) + 1)
+            if (uname == "Shared" || uname == "[REDACTED]" || uname == "Deleted") {
                 out = out m
             } else {
-                out = out "/Users/[REDACTED]"
+                out = out prefix "[REDACTED]"
             }
             s = substr(s, RSTART + RLENGTH)
         }
         return out s
+    }
+    function redact_users(s) {
+        if (index(s, "\\134/Users\\134/") > 0) {
+            s = redact_users_with_prefix(s, users_octal_re, "\\134/Users\\134/")
+        }
+        if (index(s, "\\/Users\\/") > 0) {
+            s = redact_users_with_prefix(s, users_json_re, "\\/Users\\/")
+        }
+        if (index(s, "/Users/") > 0) {
+            s = redact_users_with_prefix(s, users_plain_re, "/Users/")
+        }
+        return s
     }
     function leading_spaces(s) {
         match(s, /^[ ]*/)
         return RLENGTH
     }
     BEGIN {
+        ruser = ENVIRON["PCD_RUSER"]
+        rname = ENVIRON["PCD_RNAME"]
+        lhost = ENVIRON["PCD_LHOST"]
+        hname = ENVIRON["PCD_HNAME"]
+        fqdn = ENVIRON["PCD_FQDN"]
+        shost = ENVIRON["PCD_SHOST"]
+        cname = ENVIRON["PCD_CNAME"]
+        hw_uuid = ENVIRON["PCD_HW_UUID"]
+        hw_serial = ENVIRON["PCD_HW_SERIAL"]
+        redact_ids = ENVIRON["PCD_REDACT_IDS"] + 0
+
         in_wifi_block = 0
         wifi_indent = 0
         hex2 = "[0-9A-Fa-f][0-9A-Fa-f]"
         mac_re = hex2 ":" hex2 ":" hex2 ":" hex2 ":" hex2 ":" hex2
         mac_dash_re = hex2 "-" hex2 "-" hex2 "-" hex2 "-" hex2 "-" hex2
         email_re = "[A-Za-z0-9._%+-]+@[A-Za-z0-9][A-Za-z0-9-]*\\.[A-Za-z0-9.-]*[A-Za-z][A-Za-z]"
-        scrub_host = (length(lhost) >= 4 && tolower(lhost) != "localhost" && tolower(lhost) != "macbook" && tolower(lhost) != "imac")
+        users_seg_re = "[^]/[:space:]\047\"`,;<>()\\\\}]+"
+        users_octal_re = "\\\\134/Users\\\\134/" users_seg_re
+        users_json_re = "\\\\/Users\\\\/" users_seg_re
+        users_plain_re = "/Users/" users_seg_re
+
+        low_lhost = tolower(lhost)
+        low_lhost_local = (low_lhost != "" ? low_lhost ".local" : "")
+        low_hname = tolower(hname)
+        low_fqdn = tolower(fqdn)
+        low_shost = tolower(shost)
+        low_hname_short = low_hname
+        sub(/\..*$/, "", low_hname_short)
+        low_cname = tolower(cname)
+        low_cname_ascii = low_cname
+        gsub(/\342\200\231/, "\047", low_cname_ascii)
+        low_rname = tolower(rname)
+        low_ruser = tolower(ruser)
+        low_hw_uuid = tolower(hw_uuid)
+        low_hw_serial = tolower(hw_serial)
+
+        scrub_lhost = !is_generic_host(low_lhost)
+        scrub_fqdn = (!is_generic_host(low_fqdn) && low_fqdn != low_lhost_local)
+        scrub_hname = (!is_generic_host(low_hname) && low_hname != low_fqdn && low_hname != low_lhost_local)
+        scrub_shost = (!is_generic_host(low_shost) && low_shost != low_lhost)
+        scrub_hname_short = (!is_generic_host(low_hname_short) && low_hname_short != low_lhost && low_hname_short != low_shost)
+        scrub_cname = (!is_generic_host(low_cname) && low_cname != low_lhost && low_cname != low_hname && low_cname != low_fqdn)
+        scrub_cname_ascii = (low_cname_ascii != low_cname && !is_generic_host(low_cname_ascii) && low_cname_ascii != low_lhost && low_cname_ascii != low_hname && low_cname_ascii != low_fqdn)
+        scrub_rname = (length(low_rname) >= 4 && low_rname != "root" && low_rname != "shared" && low_rname != "system administrator" && low_rname != low_ruser)
+        scrub_ruser_strict = (length(ruser) >= 3 && ruser != "root" && ruser != "Shared")
+        scrub_ruser_token = !is_generic_user(low_ruser)
+        scrub_hw_uuid = (redact_ids == 1 && length(low_hw_uuid) >= 32)
+        scrub_hw_serial = (redact_ids == 1 && length(low_hw_serial) >= 8)
     }
     {
         line = $0
@@ -326,13 +455,21 @@ sanitize_text() {
                 gsub(/"kUSBSerialNumberString"[[:space:]]*=[[:space:]]*"[^"]*"/, "\"kUSBSerialNumberString\" = \"[REDACTED]\"", line)
                 gsub(/"USB Serial Number"[[:space:]]*=[[:space:]]*"[^"]*"/, "\"USB Serial Number\" = \"[REDACTED]\"", line)
             }
-            if (index(line, "UUID") > 0 || index(line, "UDID") > 0 || index(line, "uuid_sha1") > 0 || index(line, "system-id") > 0) {
+            if (index(line, "UUID") > 0 || index(line, "uuid") > 0 || index(line, "UDID") > 0 || index(line, "system-id") > 0) {
                 gsub(/Hardware UUID:.*/, "Hardware UUID: [REDACTED]", line)
                 gsub(/Provisioning UDID:.*/, "Provisioning UDID: [REDACTED]", line)
                 gsub(/Platform UUID:.*/, "Platform UUID: [REDACTED]", line)
+                gsub(/kern\.uuid[[:space:]:=]+.*/, "kern.uuid: [REDACTED]", line)
                 gsub(/"IOPlatformUUID"[[:space:]]*=[[:space:]]*[^,;)}]+/, "\"IOPlatformUUID\" = \"[REDACTED]\"", line)
                 gsub(/"system-id"[[:space:]]*=[[:space:]]*<[^>]+>/, "\"system-id\" = <[REDACTED]>", line)
+                gsub(/"platform-uuid"[[:space:]]*=[[:space:]]*<[^>]+>/, "\"platform-uuid\" = <[REDACTED]>", line)
+                gsub(/"hardware-uuid"[[:space:]]*=[[:space:]]*<[^>]+>/, "\"hardware-uuid\" = <[REDACTED]>", line)
+                gsub(/"HardwareUUID"[[:space:]]*[:=][[:space:]]*"[^"]*"/, "\"HardwareUUID\": \"[REDACTED]\"", line)
+                gsub(/"PlatformUUID"[[:space:]]*[:=][[:space:]]*"[^"]*"/, "\"PlatformUUID\": \"[REDACTED]\"", line)
                 gsub(/\047uuid_sha1\047:[[:space:]]*\047[^\047]*\047/, "\047uuid_sha1\047: \047[REDACTED]\047", line)
+                if (index(line, "previous-system-uuid") > 0 && match(line, /("?previous-system-uuid"?)[[:space:]:=]+/)) {
+                    line = substr(line, 1, RSTART + RLENGTH - 1) "[REDACTED]"
+                }
             }
             if (index(line, "OCLP-Spoofed") > 0 || index(line, "BridgePatcher-Spoofed") > 0 || index(line, "SerialNumber") > 0) { # branding: legacy
                 if (match(line, /(OCLP-Spoofed-SN|OCLP-Spoofed-MLB|BridgePatcher-Spoofed-SN|BridgePatcher-Spoofed-MLB|SystemSerialNumber|BoardSerialNumber)/)) { # branding: legacy
@@ -341,8 +478,14 @@ sanitize_text() {
             }
             if (index(line, "MLB") > 0 || index(line, "ROM") > 0 || index(line, "SystemUUID") > 0 || index(line, "SystemID") > 0 || index(line, "SerialNumber") > 0) {
                 if (line ~ /"(MLB|ROM|SystemUUID|SystemID|SystemSerialNumber|BoardSerialNumber)"[[:space:]]*=/) {
-                    gsub(/"(MLB|ROM|SystemUUID|SystemID)"[[:space:]]*=[[:space:]]*<[^>]+>/, "\"\\1\" = <[REDACTED]>", line)
-                    gsub(/"(MLB|ROM|SystemUUID|SystemID|SystemSerialNumber|BoardSerialNumber)"[[:space:]]*=[[:space:]]*"[^"]*"/, "\"\\1\" = \"[REDACTED]\"", line)
+                    if (match(line, /"(MLB|ROM|SystemUUID|SystemID)"[[:space:]]*=[[:space:]]*<[^>]+>/)) {
+                        key_tok = substr(line, RSTART, index(substr(line, RSTART), "=") - 1)
+                        line = substr(line, 1, RSTART - 1) key_tok "= <[REDACTED]>" substr(line, RSTART + RLENGTH)
+                    }
+                    if (match(line, /"(MLB|ROM|SystemUUID|SystemID|SystemSerialNumber|BoardSerialNumber)"[[:space:]]*=[[:space:]]*"[^"]*"/)) {
+                        key_tok = substr(line, RSTART, index(substr(line, RSTART), "=") - 1)
+                        line = substr(line, 1, RSTART - 1) key_tok "= \"[REDACTED]\"" substr(line, RSTART + RLENGTH)
+                    }
                 }
                 if (line ~ /(^|[[:space:]])(MLB|ROM|SystemUUID|SystemID)[[:space:]]*[:=]/) {
                     if (match(line, /(MLB|ROM|SystemUUID|SystemID)[[:space:]]*[:=]/)) {
@@ -382,14 +525,14 @@ sanitize_text() {
         if (index(line, "SSID") > 0 || index(line, "Passphrase") > 0 || index(line, "passphrase") > 0 || index(line, "psk") > 0) {
             if (line ~ /(SSID|BSSID|Passphrase|passphrase|psk)[[:space:]]*[:=]/) {
                 if (!(line ~ /(PCIe Device|DID=0x|VID=0x|RID=0x)/ && line !~ /BSSID/ && line ~ /SSID[[:space:]]*=[[:space:]]*0x[0-9A-Fa-f]+/)) {
-                    gsub(/([Bb]?SSID)[[:space:]]*[:=][[:space:]]*[^,;)\]}]+/, "[REDACTED_WIFI]", line)
+                    gsub(/([Bb]?SSID)[[:space:]]*[:=][[:space:]]*[^],;)}]+/, "[REDACTED_WIFI]", line)
                 }
-                gsub(/([Pp]assphrase|psk)[[:space:]]*[:=][[:space:]]*[^,;)\]}]+/, "[REDACTED_SECRET]", line)
+                gsub(/([Pp]assphrase|psk)[[:space:]]*[:=][[:space:]]*[^],;)}]+/, "[REDACTED_SECRET]", line)
             }
         }
         if (index(line, "assword") > 0 || index(line, "uthKey") > 0 || index(line, "uthkey") > 0) {
             if (line ~ /([Pp]assword|[Aa]uth[Kk]ey)[[:space:]]*[:=]/) {
-                gsub(/([Pp]assword|[Aa]uth[Kk]ey)[[:space:]]*[:=][[:space:]]*[^[:space:],;)\]}]+/, "[REDACTED_SECRET]", line)
+                gsub(/([Pp]assword|[Aa]uth[Kk]ey)[[:space:]]*[:=][[:space:]]*[^][:space:],;)}]+/, "[REDACTED_SECRET]", line)
             }
         }
 
@@ -403,29 +546,117 @@ sanitize_text() {
             gsub(email_re, "[REDACTED_EMAIL]", line)
         }
 
-        # Local /Users/<username> paths (preserving /Users/Shared)
-        if (index(line, "/Users/") > 0) {
+        # Local /Users/<username> paths across literal, JSON-escaped, and Sandbox octal-escaped forms
+        if (index(line, "Users") > 0) {
             line = redact_users(line)
         }
 
-        # Machine LocalHostName in uname/system.log/install.log
-        if (scrub_host && index(line, lhost) > 0) {
-            line = replace_fixed(line, lhost ".local", "[REDACTED_HOST].local")
-            line = replace_fixed(line, lhost, "[REDACTED_HOST]")
+        # Unified-log user session messages (TargetUserSession / ConsoleUser)
+        if (index(line, "TargetUserSession") > 0) {
+            if (match(line, /TargetUserSession[[:space:]]+[0-9]+[[:space:]]+for[[:space:]]+[^][:space:],;)}]+/)) {
+                seg = substr(line, RSTART, RLENGTH)
+                tu_tok = seg
+                sub(/^.*[[:space:]]/, "", tu_tok)
+                if (tu_tok != "NULL" && tu_tok != "root" && tu_tok != "[REDACTED]") {
+                    sub(/[^][:space:],;)}]+$/, "[REDACTED]", seg)
+                    line = substr(line, 1, RSTART - 1) seg substr(line, RSTART + RLENGTH)
+                }
+            } else if (match(line, /TargetUserSession[[:space:]]+[^][:space:]0-9,;)}][^][:space:],;)}]*[[:space:]]+[0-9]+/)) {
+                seg = substr(line, RSTART, RLENGTH)
+                tu_tok = seg
+                sub(/^TargetUserSession[[:space:]]+/, "", tu_tok)
+                sub(/[[:space:]]+[0-9]+$/, "", tu_tok)
+                if (tu_tok != "NULL" && tu_tok != "root" && tu_tok != "[REDACTED]") {
+                    sub(/^TargetUserSession[[:space:]]+[^][:space:],;)}]+/, "TargetUserSession [REDACTED]", seg)
+                    line = substr(line, 1, RSTART - 1) seg substr(line, RSTART + RLENGTH)
+                }
+            }
+        }
+        if (index(line, "ConsoleUser") > 0 && index(line, "\047") > 0) {
+            cu_out = ""
+            cu_rem = line
+            while (match(cu_rem, /\047[^\047]+\047/)) {
+                cu_out = cu_out substr(cu_rem, 1, RSTART - 1)
+                cu_tok = substr(cu_rem, RSTART + 1, RLENGTH - 2)
+                if (cu_tok == "NULL" || cu_tok == "root" || cu_tok == "loginwindow" || cu_tok == "_mbsetupuser" || cu_tok == "[REDACTED]") {
+                    cu_out = cu_out "\047" cu_tok "\047"
+                } else {
+                    cu_out = cu_out "\047[REDACTED]\047"
+                }
+                cu_rem = substr(cu_rem, RSTART + RLENGTH)
+            }
+            line = cu_out cu_rem
         }
 
-        # Explicit user= / User: fields, cfprefsd tuples, and ls -la owner columns matching invoking non-root username
-        if (length(ruser) >= 3 && ruser != "root" && ruser != "Shared" && index(line, ruser) > 0) {
-            gsub("([Uu]sername|[Uu]ser|[Aa]ccount)[[:space:]]*[:=][[:space:]]*" ruser "([^A-Za-z0-9_-]|$)", "User: [REDACTED] ", line)
+        # Hostnames, ComputerName, RealName, username, and (under --redact-identifiers) literal hardware UUID/serial
+        low_line = tolower(line)
+        if (scrub_lhost && index(low_line, low_lhost_local) > 0) {
+            line = replace_fixed_ci(line, low_lhost_local, "[REDACTED_HOST].local")
+            low_line = tolower(line)
+        }
+        if (scrub_fqdn && index(low_line, low_fqdn) > 0) {
+            line = replace_fixed_ci(line, low_fqdn, "[REDACTED_HOST]")
+            low_line = tolower(line)
+        }
+        if (scrub_hname && index(low_line, low_hname) > 0) {
+            line = replace_fixed_ci(line, low_hname, "[REDACTED_HOST]")
+            low_line = tolower(line)
+        }
+        if (scrub_cname && index(low_line, low_cname) > 0) {
+            line = replace_fixed_ci(line, low_cname, "[REDACTED_HOST]")
+            low_line = tolower(line)
+        }
+        if (scrub_cname_ascii && index(low_line, low_cname_ascii) > 0) {
+            line = replace_fixed_ci(line, low_cname_ascii, "[REDACTED_HOST]")
+            low_line = tolower(line)
+        }
+        if (scrub_lhost && index(low_line, low_lhost) > 0) {
+            line = replace_token_ci(line, low_lhost, "[REDACTED_HOST]")
+            low_line = tolower(line)
+        }
+        if (scrub_shost && index(low_line, low_shost) > 0) {
+            line = replace_token_ci(line, low_shost, "[REDACTED_HOST]")
+            low_line = tolower(line)
+        }
+        if (scrub_hname_short && index(low_line, low_hname_short) > 0) {
+            line = replace_token_ci(line, low_hname_short, "[REDACTED_HOST]")
+            low_line = tolower(line)
+        }
+        if (scrub_rname && index(low_line, low_rname) > 0) {
+            line = replace_fixed_ci(line, low_rname, "[REDACTED]")
+            low_line = tolower(line)
+        }
+        if (scrub_ruser_strict && index(low_line, low_ruser) > 0) {
             if (index(line, "kCFPreferences") > 0) {
-                line = replace_fixed(line, ", " ruser ", kCFPreferences", ", [REDACTED], kCFPreferences")
+                line = replace_fixed_ci(line, ", " low_ruser ", kcfpreferences", ", [REDACTED], kCFPreferences")
             }
             if (match(line, /^[-dlcbps][-rwxstST]+[@+]?[[:space:]]+[0-9]+[[:space:]]+/)) {
                 rest = substr(line, RLENGTH + 1)
-                if (substr(rest, 1, length(ruser)) == ruser && substr(rest, length(ruser) + 1, 1) ~ /[[:space:]]/) {
+                if (tolower(substr(rest, 1, length(ruser))) == low_ruser && substr(rest, length(ruser) + 1, 1) ~ /[[:space:]]/) {
                     line = substr(line, 1, RLENGTH) "[REDACTED]" substr(rest, length(ruser) + 1)
                 }
             }
+            if (scrub_ruser_token) {
+                line = replace_token_ci(line, low_ruser, "[REDACTED]")
+            } else {
+                line = replace_token_ci(line, "username: " low_ruser, "User: [REDACTED]")
+                line = replace_token_ci(line, "username=" low_ruser, "User: [REDACTED]")
+                line = replace_token_ci(line, "user: " low_ruser, "User: [REDACTED]")
+                line = replace_token_ci(line, "user=" low_ruser, "User: [REDACTED]")
+                line = replace_token_ci(line, "account: " low_ruser, "User: [REDACTED]")
+                line = replace_token_ci(line, "account=" low_ruser, "User: [REDACTED]")
+                line = replace_fixed_ci(line, "user=\"" low_ruser "\"", "user=\"[REDACTED]\"")
+                line = replace_fixed_ci(line, "user=\047" low_ruser "\047", "user=\047[REDACTED]\047")
+                line = replace_fixed_ci(line, "(" low_ruser ")", "([REDACTED])")
+            }
+            low_line = tolower(line)
+        }
+        if (scrub_hw_uuid && index(low_line, low_hw_uuid) > 0) {
+            line = replace_fixed_ci(line, low_hw_uuid, "[REDACTED]")
+            low_line = tolower(line)
+        }
+        if (scrub_hw_serial && index(low_line, low_hw_serial) > 0) {
+            line = replace_fixed_ci(line, low_hw_serial, "[REDACTED]")
         }
 
         print line
@@ -437,28 +668,228 @@ sanitize_string() {
 }
 
 sanitize_filename() {
+    emulate -L zsh
+    setopt EXTENDED_GLOB
     local fname="$1"
-    if [[ ${#LOCAL_HOST} -ge 4 && "${LOCAL_HOST:l}" != "localhost" ]]; then
-        fname="${fname//$LOCAL_HOST/host}"
+    local h hl
+    for h in "$FQDN_HOST" "$HOST_NAME" "$COMPUTER_NAME" "$LOCAL_HOST" "$SHORT_HOST"; do
+        hl="${h:l}"
+        if [[ ${#h} -ge 4 && "$hl" != "localhost" && "$hl" != "localhost.localdomain" && "$hl" != "macbook" && "$hl" != "macbook-pro" && "$hl" != "macbook-air" && "$hl" != "imac" && "$hl" != "macmini" && "$hl" != "mac-mini" && "$hl" != "macpro" && "$hl" != "mac-pro" ]]; then
+            fname="${fname//(#i)${(b)h}/host}"
+        fi
+    done
+    if [[ ${#REAL_FULL_NAME} -ge 4 && "${REAL_FULL_NAME:l}" != "root" && "${REAL_FULL_NAME:l}" != "shared" && "${REAL_FULL_NAME:l}" != "system administrator" ]]; then
+        fname="${fname//(#i)${(b)REAL_FULL_NAME}/user}"
     fi
-    if [[ ${#REAL_USER} -ge 3 && "$REAL_USER" != "root" && "$REAL_USER" != "Shared" ]]; then
-        fname="${fname//$REAL_USER/user}"
+    if [[ ${#REAL_USER} -ge 3 && "${REAL_USER:l}" != "root" && "${REAL_USER:l}" != "shared" ]]; then
+        fname="${fname//(#i)${(b)REAL_USER}/user}"
+    fi
+    if [[ $REDACT_IDENTIFIERS -eq 1 ]]; then
+        if [[ ${#HOST_HW_UUID} -ge 32 ]]; then
+            fname="${fname//(#i)${(b)HOST_HW_UUID}/uuid}"
+        fi
+        if [[ ${#HOST_SERIAL} -ge 8 ]]; then
+            fname="${fname//(#i)${(b)HOST_SERIAL}/serial}"
+        fi
     fi
     print -r -- "$fname"
 }
 
 # Stream-scrub sensitive keys in Apple XML plists (ioreg -a dumps) while preserving valid XML.
 sanitize_plist_xml() {
-    LC_ALL=C /usr/bin/awk -v redact_ids="$REDACT_IDENTIFIERS" '
+    LC_ALL=C \
+        PCD_RUSER="$REAL_USER" \
+        PCD_RNAME="$REAL_FULL_NAME" \
+        PCD_LHOST="$LOCAL_HOST" \
+        PCD_HNAME="$HOST_NAME" \
+        PCD_FQDN="$FQDN_HOST" \
+        PCD_SHOST="$SHORT_HOST" \
+        PCD_CNAME="$COMPUTER_NAME" \
+        PCD_HW_UUID="$HOST_HW_UUID" \
+        PCD_HW_SERIAL="$HOST_SERIAL" \
+        PCD_REDACT_IDS="$REDACT_IDENTIFIERS" \
+        /usr/bin/awk '
+    function replace_fixed_ci(s, low_n, repl,    out, low_s, pos, nlen) {
+        nlen = length(low_n)
+        if (nlen == 0) return s
+        low_s = tolower(s)
+        if (index(low_s, low_n) == 0) return s
+        out = ""
+        while ((pos = index(low_s, low_n)) > 0) {
+            out = out substr(s, 1, pos - 1) repl
+            s = substr(s, pos + nlen)
+            low_s = substr(low_s, pos + nlen)
+        }
+        return out s
+    }
+    function is_ident_char(ch) {
+        return (ch != "" && ch ~ /^[A-Za-z0-9_-]$/)
+    }
+    function replace_token_ci(s, low_n, repl,    out, low_s, pos, nlen, prev_c, next_c) {
+        nlen = length(low_n)
+        if (nlen == 0) return s
+        low_s = tolower(s)
+        if (index(low_s, low_n) == 0) return s
+        out = ""
+        while ((pos = index(low_s, low_n)) > 0) {
+            prev_c = (pos > 1) ? substr(s, pos - 1, 1) : ((length(out) > 0) ? substr(out, length(out), 1) : "")
+            next_c = (pos + nlen <= length(s)) ? substr(s, pos + nlen, 1) : ""
+            if (!is_ident_char(prev_c) && !is_ident_char(next_c)) {
+                out = out substr(s, 1, pos - 1) repl
+            } else {
+                out = out substr(s, 1, pos + nlen - 1)
+            }
+            s = substr(s, pos + nlen)
+            low_s = substr(low_s, pos + nlen)
+        }
+        return out s
+    }
+    function is_generic_host(h) {
+        return (length(h) < 4 || h == "localhost" || h == "localhost.localdomain" || h == "macbook" || h == "macbook-pro" || h == "macbook-air" || h == "imac" || h == "macmini" || h == "mac-mini" || h == "macpro" || h == "mac-pro")
+    }
+    function is_generic_user(u) {
+        return (length(u) < 3 || u == "root" || u == "shared" || u == "user" || u == "admin" || u == "guest" || u == "system" || u == "apple" || u == "daemon" || u == "nobody" || u == "staff" || u == "wheel" || u == "local" || u == "macos" || u == "test" || u == "default" || u == "mobile" || u == "kernel" || u == "window" || u == "metal" || u == "driver" || u == "server" || u == "client" || u == "helper" || u == "agent" || u == "config" || u == "debug" || u == "error" || u == "login" || u == "update" || u == "install" || u == "boot" || u == "disk" || u == "volume" || u == "audio" || u == "video" || u == "network" || u == "wifi" || u == "screen" || u == "display" || u == "memory" || u == "power" || u == "sleep")
+    }
+    function redact_users_with_prefix(s, pat, prefix,    out, m, uname) {
+        out = ""
+        while (match(s, pat)) {
+            out = out substr(s, 1, RSTART - 1)
+            m = substr(s, RSTART, RLENGTH)
+            uname = substr(m, length(prefix) + 1)
+            if (uname == "Shared" || uname == "[REDACTED]" || uname == "Deleted") {
+                out = out m
+            } else {
+                out = out prefix "[REDACTED]"
+            }
+            s = substr(s, RSTART + RLENGTH)
+        }
+        return out s
+    }
+    function redact_users_in_str(s) {
+        if (index(s, "\\134/Users\\134/") > 0) {
+            s = redact_users_with_prefix(s, users_octal_re, "\\134/Users\\134/")
+        }
+        if (index(s, "\\/Users\\/") > 0) {
+            s = redact_users_with_prefix(s, users_json_re, "\\/Users\\/")
+        }
+        if (index(s, "/Users/") > 0) {
+            s = redact_users_with_prefix(s, users_plain_re, "/Users/")
+        }
+        return s
+    }
+    function scrub_string_value(val,    low_val) {
+        if (index(val, ":") > 0) {
+            gsub(mac_re, "[REDACTED_MAC]", val)
+        }
+        if (index(val, "@") > 0) {
+            gsub(email_re, "[REDACTED_EMAIL]", val)
+        }
+        if (index(val, "Users") > 0) {
+            val = redact_users_in_str(val)
+        }
+        low_val = tolower(val)
+        if (scrub_lhost && index(low_val, low_lhost_local) > 0) {
+            val = replace_fixed_ci(val, low_lhost_local, "[REDACTED_HOST].local")
+            low_val = tolower(val)
+        }
+        if (scrub_fqdn && index(low_val, low_fqdn) > 0) {
+            val = replace_fixed_ci(val, low_fqdn, "[REDACTED_HOST]")
+            low_val = tolower(val)
+        }
+        if (scrub_hname && index(low_val, low_hname) > 0) {
+            val = replace_fixed_ci(val, low_hname, "[REDACTED_HOST]")
+            low_val = tolower(val)
+        }
+        if (scrub_cname && index(low_val, low_cname) > 0) {
+            val = replace_fixed_ci(val, low_cname, "[REDACTED_HOST]")
+            low_val = tolower(val)
+        }
+        if (scrub_cname_ascii && index(low_val, low_cname_ascii) > 0) {
+            val = replace_fixed_ci(val, low_cname_ascii, "[REDACTED_HOST]")
+            low_val = tolower(val)
+        }
+        if (scrub_lhost && index(low_val, low_lhost) > 0) {
+            val = replace_token_ci(val, low_lhost, "[REDACTED_HOST]")
+            low_val = tolower(val)
+        }
+        if (scrub_shost && index(low_val, low_shost) > 0) {
+            val = replace_token_ci(val, low_shost, "[REDACTED_HOST]")
+            low_val = tolower(val)
+        }
+        if (scrub_hname_short && index(low_val, low_hname_short) > 0) {
+            val = replace_token_ci(val, low_hname_short, "[REDACTED_HOST]")
+            low_val = tolower(val)
+        }
+        if (scrub_rname && index(low_val, low_rname) > 0) {
+            val = replace_fixed_ci(val, low_rname, "[REDACTED]")
+            low_val = tolower(val)
+        }
+        if (scrub_ruser_token && index(low_val, low_ruser) > 0) {
+            val = replace_token_ci(val, low_ruser, "[REDACTED]")
+            low_val = tolower(val)
+        }
+        if (scrub_hw_uuid && index(low_val, low_hw_uuid) > 0) {
+            val = replace_fixed_ci(val, low_hw_uuid, "[REDACTED]")
+            low_val = tolower(val)
+        }
+        if (scrub_hw_serial && index(low_val, low_hw_serial) > 0) {
+            val = replace_fixed_ci(val, low_hw_serial, "[REDACTED]")
+        }
+        return val
+    }
     BEGIN {
+        ruser = ENVIRON["PCD_RUSER"]
+        rname = ENVIRON["PCD_RNAME"]
+        lhost = ENVIRON["PCD_LHOST"]
+        hname = ENVIRON["PCD_HNAME"]
+        fqdn = ENVIRON["PCD_FQDN"]
+        shost = ENVIRON["PCD_SHOST"]
+        cname = ENVIRON["PCD_CNAME"]
+        hw_uuid = ENVIRON["PCD_HW_UUID"]
+        hw_serial = ENVIRON["PCD_HW_SERIAL"]
+        redact_ids = ENVIRON["PCD_REDACT_IDS"] + 0
+
+        low_lhost = tolower(lhost)
+        low_lhost_local = (low_lhost != "" ? low_lhost ".local" : "")
+        low_hname = tolower(hname)
+        low_fqdn = tolower(fqdn)
+        low_shost = tolower(shost)
+        low_hname_short = low_hname
+        sub(/\..*$/, "", low_hname_short)
+        low_cname = tolower(cname)
+        low_cname_ascii = low_cname
+        gsub(/\342\200\231/, "\047", low_cname_ascii)
+        low_rname = tolower(rname)
+        low_ruser = tolower(ruser)
+        low_hw_uuid = tolower(hw_uuid)
+        low_hw_serial = tolower(hw_serial)
+
+        scrub_lhost = !is_generic_host(low_lhost)
+        scrub_fqdn = (!is_generic_host(low_fqdn) && low_fqdn != low_lhost_local)
+        scrub_hname = (!is_generic_host(low_hname) && low_hname != low_fqdn && low_hname != low_lhost_local)
+        scrub_shost = (!is_generic_host(low_shost) && low_shost != low_lhost)
+        scrub_hname_short = (!is_generic_host(low_hname_short) && low_hname_short != low_lhost && low_hname_short != low_shost)
+        scrub_cname = (!is_generic_host(low_cname) && low_cname != low_lhost && low_cname != low_hname && low_cname != low_fqdn)
+        scrub_cname_ascii = (low_cname_ascii != low_cname && !is_generic_host(low_cname_ascii) && low_cname_ascii != low_lhost && low_cname_ascii != low_hname && low_cname_ascii != low_fqdn)
+        scrub_rname = (length(low_rname) >= 4 && low_rname != "root" && low_rname != "shared" && low_rname != "system administrator" && low_rname != low_ruser)
+        scrub_ruser_token = !is_generic_user(low_ruser)
+        scrub_hw_uuid = (redact_ids == 1 && length(low_hw_uuid) >= 32)
+        scrub_hw_serial = (redact_ids == 1 && length(low_hw_serial) >= 8)
+
         redact_next = 0
         in_data = 0
         hex2 = "[0-9A-Fa-f][0-9A-Fa-f]"
         mac_re = hex2 ":" hex2 ":" hex2 ":" hex2 ":" hex2 ":" hex2
+        email_re = "[A-Za-z0-9._%+-]+@[A-Za-z0-9][A-Za-z0-9-]*\\.[A-Za-z0-9.-]*[A-Za-z][A-Za-z]"
+        users_seg_re = "[^]/[:space:]\047\"`,;<>()\\\\}]+"
+        users_octal_re = "\\\\134/Users\\\\134/" users_seg_re
+        users_json_re = "\\\\/Users\\\\/" users_seg_re
+        users_plain_re = "/Users/" users_seg_re
+        personal_keys = "IOMACAddress|IOEthernetAddress|mac-address|local-mac-address|bluetoothAddress|fmm-mobileme-token-[^<]*|fmm-computer-name|bluetoothActiveControllerInfo|bluetoothInternalControllerInfo|SSID_STR|BSSID|wifi-ssid|kCGSS?ession(Long)?UserNameKey|CGSSessionUniqueSessionUUID|ComputerName|LocalHostName|HostName"
         if (redact_ids == 1) {
-            sensitive_re = "<key>(IOPlatformSerialNumber|IOPlatformUUID|serial-number|system-id|SystemID|ap-ecid|ApECID|random-seed|SystemSerialNumber|BoardSerialNumber|custom_serial_number|custom_board_serial_number|MLB|ROM|SystemUUID|IOMACAddress|IOEthernetAddress|mac-address|local-mac-address|bluetoothAddress|kUSBSerialNumberString|USB Serial Number|SerialNumber|OCLP-Spoofed-SN|OCLP-Spoofed-MLB|BridgePatcher-Spoofed-SN|BridgePatcher-Spoofed-MLB|fmm-mobileme-token-[^<]*|fmm-computer-name|bluetoothActiveControllerInfo|bluetoothInternalControllerInfo|SSID_STR|BSSID|wifi-ssid)</key>" # branding: legacy
+            sensitive_re = "<key>(IOPlatformSerialNumber|IOPlatformUUID|serial-number|system-id|SystemID|ap-ecid|ApECID|random-seed|SystemSerialNumber|BoardSerialNumber|custom_serial_number|custom_board_serial_number|MLB|ROM|SystemUUID|kUSBSerialNumberString|USB Serial Number|SerialNumber|OCLP-Spoofed-SN|OCLP-Spoofed-MLB|BridgePatcher-Spoofed-SN|BridgePatcher-Spoofed-MLB|previous-system-uuid|platform-uuid|hardware-uuid|HardwareUUID|PlatformUUID|ThunderboltUUID|" personal_keys ")</key>" # branding: legacy
         } else {
-            sensitive_re = "<key>(IOMACAddress|IOEthernetAddress|mac-address|local-mac-address|bluetoothAddress|fmm-mobileme-token-[^<]*|fmm-computer-name|bluetoothActiveControllerInfo|bluetoothInternalControllerInfo|SSID_STR|BSSID|wifi-ssid)</key>"
+            sensitive_re = "<key>(" personal_keys ")</key>"
         }
     }
     in_data {
@@ -479,8 +910,8 @@ sanitize_plist_xml() {
             print
             next
         }
-        if ($0 ~ /<data>[[:space:]]*$/) {
-            sub(/<data>[[:space:]]*$/, "<data></data>")
+        if ($0 ~ /<data>/) {
+            sub(/<data>.*/, "<data></data>")
             print
             in_data = 1
             next
@@ -491,9 +922,16 @@ sanitize_plist_xml() {
     {
         if ($0 ~ sensitive_re) {
             redact_next = 1
-        }
-        if (index($0, ":") > 0 && index($0, "<string>") > 0) {
-            gsub(mac_re, "[REDACTED_MAC]")
+        } else if (index($0, "<string>") > 0 && index($0, "</string>") > 0) {
+            s_open = index($0, "<string>")
+            s_close = index($0, "</string>")
+            if (s_close > s_open + 8) {
+                s_val = substr($0, s_open + 8, s_close - (s_open + 8))
+                s_new = scrub_string_value(s_val)
+                if (s_new != s_val) {
+                    $0 = substr($0, 1, s_open + 7) s_new substr($0, s_close)
+                }
+            }
         }
         print
     }'
@@ -1006,7 +1444,7 @@ parse_options_file() {
             OPENCORE_LOGS_ONLY) OPENCORE_LOGS_ONLY_DIR="$opt_val" ;;
             OPENCORE_LOGS_OWNER) OPENCORE_LOGS_OWNER="$opt_val" ;;
             OWNER_UID_GID) OWNER_UID_GID="$opt_val" ;;
-            CALLER_USER) [[ -n "$opt_val" ]] && REAL_USER="$opt_val" ;;
+            CALLER_USER) [[ -n "$opt_val" ]] && { REAL_USER="$opt_val"; resolve_real_full_name; } ;;
             CALLER_HOME) [[ -n "$opt_val" && -d "$opt_val" ]] && REAL_HOME="$opt_val" ;;
             PROGRESS_LOG) PROGRESS_LOG="$opt_val" ;;
         esac
