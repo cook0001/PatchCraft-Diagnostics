@@ -22,6 +22,7 @@ zsh ./Collect-PatchCraft-Diagnostics.command
 ```
 
 Useful CLI flags:
+
 - `--redact-identifiers` — also redact hardware serials, MLB, ROM, UUIDs, and `ApECID` for public GitHub issues.
 - `--no-split` — keep everything in a single `.zip` instead of splitting at 24 MB.
 - `--target-volume /Volumes/<Name>` — collect offline panics, logs, and APFS drive info from another mounted macOS volume.
@@ -64,29 +65,17 @@ zsh ./Collect-PatchCraft-Diagnostics.command --terminal --out /Volumes/<DriveNam
 - **Maintainer Triage CLI (`tools/triage_bundle.py`)**:
   - Summarizes `.zip` bundles (including split parts), `.pcenc` encrypted bundles, or directories without manual extraction, supports `--json`, `--grep`, `--usb-out`, `--check-redaction`, `--check-safety` (flags Mach-O/ELF/PE binaries, installers, scripts, macros, and symlinks, with zip-bomb caps and non-executable `0644` safe `--extract`), `--clamscan`, `--key-dir` (defaults to `$PATCHCRAFT_LOG_KEY_DIR` or `~/.config/patchcraft/log-keys`), `--private-key`, and `--decrypt-out`.
 
-## Private Log Upload Key Setup (Maintainers)
-
-Release builds (`./scripts/build-app.sh --release`) require an RSA-3072/4096 recipient public key installed in `resources/upload_recipient_pub.pem` and synced into `UPLOAD_EMBEDDED_PUBKEY` inside `collector/Collect-PatchCraft-Diagnostics.command`:
-
-```sh
-mkdir -p ~/.config/patchcraft/log-keys && chmod 700 ~/.config/patchcraft/log-keys
-/usr/bin/openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 \
-  -out ~/.config/patchcraft/log-keys/pc-log-2026-01.pem
-chmod 600 ~/.config/patchcraft/log-keys/pc-log-2026-01.pem
-/usr/bin/openssl pkey -in ~/.config/patchcraft/log-keys/pc-log-2026-01.pem \
-  -pubout -out resources/upload_recipient_pub.pem
-```
-
-Keep the private `.pem` strictly offline on your triage Mac (never on the upload server). For local development and testing, override via `PATCHCRAFT_UPLOAD_ENDPOINT`, `PATCHCRAFT_UPLOAD_PUBKEY`, and `PATCHCRAFT_UPLOAD_KEY_ID` (or CLI `--upload-endpoint` / `--upload-pubkey` / `--upload-key-id`).
-
 ## Privacy and Redaction
 
 Always redacted before packaging:
+
 - MAC addresses, Bluetooth controller info, Find My / iCloud NVRAM tokens, Wi-Fi SSIDs/BSSIDs/passphrases, network signatures, computer and user names, email addresses, and `/Users/<username>` paths (preserving `/Users/Shared`).
 
 Hardware identifiers (Mac serial number, MLB, ROM, UUIDs, spoofed serial NVRAM keys, and OpenCore `ApECID`) are kept by default for private T2 research. Check **Redact hardware identifiers** in the app (or pass `--redact-identifiers` on the CLI) when preparing a bundle for a public GitHub issue.
 
 ## Building & Testing
+
+Release builds expect an RSA-3072/4096 recipient public key at `resources/upload_recipient_pub.pem` (synced into `UPLOAD_EMBEDDED_PUBKEY` in the collector); for local testing, override via `PATCHCRAFT_UPLOAD_ENDPOINT`, `PATCHCRAFT_UPLOAD_PUBKEY`, and `PATCHCRAFT_UPLOAD_KEY_ID`.
 
 ```sh
 # Build Universal2 dist/PatchCraft Diagnostics.app (ad-hoc signed for local testing)
@@ -101,7 +90,7 @@ make test
 
 ## Support
 
-Optional support is welcome via [GitHub Sponsors](https://github.com/sponsors/cook0001) or [Ko-fi](https://ko-fi.com/patchcraft).
+Support development via [GitHub Sponsors](https://github.com/sponsors/cook0001) or [Ko-fi](https://ko-fi.com/patchcraft).
 
 ## License
 
