@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Daniel Cook (cook0001). All Rights Reserved.
+
 """Maintainer triage CLI for PatchCraft, BridgePatcher, and OCLP diagnostic bundles.
 
 Copyright (c) 2026 Daniel Cook (cook0001). Licensed under BSD 3-Clause (see LICENSE).

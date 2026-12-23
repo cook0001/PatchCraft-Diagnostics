@@ -1,4 +1,5 @@
 #!/bin/zsh
+# SPDX-License-Identifier: BSD-3-Clause AND BSD-4-Clause
 # Collect-PatchCraft-Diagnostics.command
 # Standalone read-only diagnostic and log collector for macOS patcher troubleshooting
 # (BridgePatcher, OpenCore Legacy Patcher, Golden Gate, OCPBP, and Intel T2 Macs).
