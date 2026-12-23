@@ -132,6 +132,19 @@ WORK_DIR=""
 STAGE_DIR=""
 BUNDLE_NAME=""
 LOG_FILE=""
+_PRIV_DIR=""
+_PRIV_CALLER_UID=""
+_PRIV_CALLER_GID=""
+_PRIV_MNT_ROOT=""
+typeset -a _PRIV_TEMP_MOUNTS
+_PRIV_CLEANUP_DONE=0
+_OCLOGS_MNT_ROOT=""
+typeset -a _OCLOGS_TEMP_MOUNTS
+_OCLOGS_CLEANUP_DONE=0
+_HEALTH_WORK_TMP=""
+_HEALTH_CLEANUP_DONE=0
+_UPLOAD_WORK_TMP=""
+_MAIN_CLEANUP_DONE=0
 REAL_USER="${SUDO_USER:-${USER:-$(/usr/bin/id -un 2>/dev/null || echo "")}}"
 if [[ -z "$REAL_USER" || "$REAL_USER" == "root" ]]; then
     _console_user="$(/usr/bin/stat -f %Su /dev/console 2>/dev/null || echo "")"
@@ -1482,19 +1495,25 @@ run_opencore_logs_only() {
     fi
     /bin/mkdir -p "$dest_dir"
 
-    local -a temp_mounts=()
-    local mnt_root=""
-    mnt_root="$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/patchcraft-oclogs.XXXXXX")"
+    # Cleanup trap state must be script-global: zsh clears function locals
+    # before running an EXIT trap when the function exits.
+    _OCLOGS_TEMP_MOUNTS=()
+    _OCLOGS_CLEANUP_DONE=0
+    _OCLOGS_MNT_ROOT="$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/patchcraft-oclogs.XXXXXX")"
 
     cleanup_oclogs() {
+        (( _OCLOGS_CLEANUP_DONE )) && return 0
+        _OCLOGS_CLEANUP_DONE=1
         local mp
-        for mp in "${temp_mounts[@]}"; do
+        for mp in "${_OCLOGS_TEMP_MOUNTS[@]}"; do
             /usr/sbin/diskutil unmount "$mp" >/dev/null 2>&1 || /usr/sbin/diskutil unmount force "$mp" >/dev/null 2>&1 || true
             /bin/rmdir "$mp" 2>/dev/null || true
         done
-        [[ -n "$mnt_root" && -d "$mnt_root" ]] && /bin/rmdir "$mnt_root" 2>/dev/null || true
+        [[ -n "$_OCLOGS_MNT_ROOT" && -d "$_OCLOGS_MNT_ROOT" ]] && /bin/rmdir "$_OCLOGS_MNT_ROOT" 2>/dev/null || true
     }
     trap cleanup_oclogs EXIT
+    trap 'cleanup_oclogs; exit 130' INT
+    trap 'cleanup_oclogs; exit 143' TERM
 
     local copied=0
     local max_bytes=$(( 10 * 1024 * 1024 ))
@@ -1534,10 +1553,10 @@ run_opencore_logs_only() {
         if [[ "$mounted" == "Yes" && -n "$mpoint" && -d "$mpoint" ]]; then
             copy_from_root "$mpoint" "$dev"
         elif [[ $EUID -eq 0 ]]; then
-            tmp_mp="$mnt_root/$dev"
+            tmp_mp="$_OCLOGS_MNT_ROOT/$dev"
             /bin/mkdir -p "$tmp_mp"
             if /usr/sbin/diskutil mount readOnly nobrowse -mountPoint "$tmp_mp" "$dev" >/dev/null 2>&1; then
-                temp_mounts+=("$tmp_mp")
+                _OCLOGS_TEMP_MOUNTS+=("$tmp_mp")
                 copy_from_root "$tmp_mp" "$dev"
                 /usr/sbin/diskutil unmount "$tmp_mp" >/dev/null 2>&1 || /usr/sbin/diskutil unmount force "$tmp_mp" >/dev/null 2>&1 || true
                 /bin/rmdir "$tmp_mp" 2>/dev/null || true
@@ -1789,23 +1808,32 @@ run_privileged_helper() {
 
     /bin/mkdir -p "$priv_dir/efi" "$priv_dir/var_log" "$priv_dir/diagnostic_reports" "$priv_dir/offline_var_log" "$priv_dir/offline_diag"
 
-    local -a temp_mounts=()
-    local mnt_root
-    mnt_root="$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/patchcraft-diag-efi.XXXXXX")"
+    # Cleanup trap state must be script-global: zsh clears function locals
+    # before running an EXIT trap when the function exits.
+    _PRIV_DIR="$priv_dir"
+    _PRIV_CALLER_UID="$caller_uid"
+    _PRIV_CALLER_GID="$caller_gid"
+    _PRIV_TEMP_MOUNTS=()
+    _PRIV_CLEANUP_DONE=0
+    _PRIV_MNT_ROOT="$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/patchcraft-diag-efi.XXXXXX")"
 
     cleanup_priv() {
+        (( _PRIV_CLEANUP_DONE )) && return 0
+        _PRIV_CLEANUP_DONE=1
         local mp
-        for mp in "${temp_mounts[@]}"; do
+        for mp in "${_PRIV_TEMP_MOUNTS[@]}"; do
             /usr/sbin/diskutil unmount "$mp" >/dev/null 2>&1 || /usr/sbin/diskutil unmount force "$mp" >/dev/null 2>&1 || true
             /bin/rmdir "$mp" 2>/dev/null || true
         done
-        /bin/rmdir "$mnt_root" 2>/dev/null || true
-        if [[ -n "$caller_uid" && -n "$caller_gid" && -d "$priv_dir" ]]; then
-            /usr/sbin/chown -R "${caller_uid}:${caller_gid}" "$priv_dir" 2>/dev/null || true
-            /bin/chmod -R u+rX "$priv_dir" 2>/dev/null || true
+        [[ -n "$_PRIV_MNT_ROOT" && -d "$_PRIV_MNT_ROOT" ]] && /bin/rmdir "$_PRIV_MNT_ROOT" 2>/dev/null || true
+        if [[ -n "$_PRIV_CALLER_UID" && -n "$_PRIV_CALLER_GID" && -d "$_PRIV_DIR" ]]; then
+            /usr/sbin/chown -R "${_PRIV_CALLER_UID}:${_PRIV_CALLER_GID}" "$_PRIV_DIR" 2>/dev/null || true
+            /bin/chmod -R u+rwX "$_PRIV_DIR" 2>/dev/null || true
         fi
     }
     trap cleanup_priv EXIT
+    trap 'cleanup_priv; exit 130' INT
+    trap 'cleanup_priv; exit 143' TERM
 
     /sbin/dmesg > "$priv_dir/dmesg.raw" 2>&1 || true
 
@@ -1835,10 +1863,10 @@ run_privileged_helper() {
                 print -r -- "  -> no EFI/OC or OpenCore logs present" >> "$disc_log"
             fi
         else
-            tmp_mp="$mnt_root/$dev"
+            tmp_mp="$_PRIV_MNT_ROOT/$dev"
             /bin/mkdir -p "$tmp_mp"
             if /usr/sbin/diskutil mount readOnly nobrowse -mountPoint "$tmp_mp" "$dev" >/dev/null 2>&1; then
-                temp_mounts+=("$tmp_mp")
+                _PRIV_TEMP_MOUNTS+=("$tmp_mp")
                 print -r -- "${dev}${disk_tag}: temporarily mounted read-only (nobrowse)" >> "$disc_log"
                 if capture_efi_tree_from "$tmp_mp" "esp_${dev}" "$priv_dir/efi" "$dev"; then
                     print -r -- "  -> captured EFI/OpenCore data" >> "$disc_log"
@@ -1882,10 +1910,10 @@ run_privileged_helper() {
                     print -r -- "  -> no EFI/OC or OpenCore logs present" >> "$disc_log"
                 fi
             elif is_safe_boot_path_disk_info "$info"; then
-                tmp_mp="$mnt_root/boot_${boot_dev}"
+                tmp_mp="$_PRIV_MNT_ROOT/boot_${boot_dev}"
                 /bin/mkdir -p "$tmp_mp"
                 if /usr/sbin/diskutil mount readOnly nobrowse -mountPoint "$tmp_mp" "$boot_dev" >/dev/null 2>&1; then
-                    temp_mounts+=("$tmp_mp")
+                    _PRIV_TEMP_MOUNTS+=("$tmp_mp")
                     print -r -- "${boot_dev}${disk_tag} (boot-path): temporarily mounted read-only (nobrowse)" >> "$disc_log"
                     if capture_efi_tree_from "$tmp_mp" "boot_${boot_dev}" "$priv_dir/efi" "$boot_dev"; then
                         print -r -- "  -> captured EFI/OpenCore data" >> "$disc_log"
@@ -1947,10 +1975,10 @@ run_privileged_helper() {
                 pbp="$(print -r -- "$pbi" | LC_ALL=C /usr/bin/awk -F': *' '/Mount Point:/ {print $2; exit}')"
                 tmp_pbm=""
                 if [[ "$pbm" != "Yes" || -z "$pbp" || ! -d "$pbp" ]]; then
-                    tmp_pbm="$mnt_root/allpb_${pb_d}"
+                    tmp_pbm="$_PRIV_MNT_ROOT/allpb_${pb_d}"
                     /bin/mkdir -p "$tmp_pbm"
                     if /usr/sbin/diskutil mount readOnly nobrowse -mountPoint "$tmp_pbm" "$pb_d" >/dev/null 2>&1; then
-                        temp_mounts+=("$tmp_pbm")
+                        _PRIV_TEMP_MOUNTS+=("$tmp_pbm")
                         pbp="$tmp_pbm"
                     else
                         pbp=""
@@ -4482,6 +4510,13 @@ upload_inspect_zip_redacted() {
     return 1
 }
 
+cleanup_upload() {
+    if [[ -n "${_UPLOAD_WORK_TMP:-}" && -d "$_UPLOAD_WORK_TMP" ]]; then
+        /bin/rm -rf "$_UPLOAD_WORK_TMP"
+    fi
+    _UPLOAD_WORK_TMP=""
+}
+
 upload_bundle_file() {
     local zip_path="$1" redacted_flag="$2" stage_text="$3" mac_model="$4"
     if [[ ! -f "$zip_path" ]]; then
@@ -4545,13 +4580,9 @@ upload_bundle_file() {
         fi
     fi
 
-    local up_work
-    up_work="$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/patchcraft-upload.XXXXXX")"
+    _UPLOAD_WORK_TMP="$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/patchcraft-upload.XXXXXX")"
+    local up_work="$_UPLOAD_WORK_TMP"
     /bin/chmod 700 "$up_work"
-    cleanup_upload() {
-        [[ -n "${up_work:-}" && -d "$up_work" ]] && /bin/rm -rf "$up_work"
-    }
-    trap 'cleanup_upload; exit 130' INT TERM
 
     local pub_pem="$up_work/recipient_pub.pem"
     if ! upload_prepare_pubkey "$pub_pem"; then
@@ -4732,7 +4763,6 @@ upload_bundle_file() {
     ref_id="$(upload_json_str "$comp_json" "reference_id")"
     gh_posted="$(upload_json_bool "$comp_json" "github_comment_posted")"
     gh_url="$(upload_json_str "$comp_json" "github_comment_url")"
-    trap - INT TERM
     cleanup_upload
 
     print -r -- ""
@@ -5119,13 +5149,19 @@ run_health_audit() {
         exit 1
     fi
 
-    local work_tmp
-    work_tmp="$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/patchcraft-health.XXXXXX")"
+    _HEALTH_CLEANUP_DONE=0
+    _HEALTH_WORK_TMP="$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/patchcraft-health.XXXXXX")"
+    local work_tmp="$_HEALTH_WORK_TMP"
     /bin/chmod 700 "$work_tmp"
     cleanup_health() {
-        [[ -n "${work_tmp:-}" && -d "$work_tmp" ]] && /bin/rm -rf "$work_tmp"
+        (( _HEALTH_CLEANUP_DONE )) && return 0
+        _HEALTH_CLEANUP_DONE=1
+        cleanup_upload
+        [[ -n "${_HEALTH_WORK_TMP:-}" && -d "$_HEALTH_WORK_TMP" ]] && /bin/rm -rf "$_HEALTH_WORK_TMP"
     }
     trap cleanup_health EXIT
+    trap 'cleanup_health; exit 130' INT
+    trap 'cleanup_health; exit 143' TERM
 
     log_msg "Running local PatchCraft Health Audit (window: $HEALTH_WINDOW, unprivileged)..."
 
@@ -5586,6 +5622,9 @@ main() {
     fi
 
     if [[ -n "$UPLOAD_FILE" ]]; then
+        trap cleanup_upload EXIT
+        trap 'cleanup_upload; exit 130' INT
+        trap 'cleanup_upload; exit 143' TERM
         local standalone_model standalone_redacted
         standalone_model="$(nvram_get_clean "4D1FDA02-38C7-4A6A-9CC6-4BCCA8B30102:oem-product" || /usr/sbin/sysctl -n hw.model 2>/dev/null || echo "unknown-model")"
         standalone_redacted="$REDACT_IDENTIFIERS"
@@ -5626,10 +5665,19 @@ main() {
     LOG_FILE="$STAGE_DIR/collection.log"
     : > "$LOG_FILE"
 
+    _MAIN_CLEANUP_DONE=0
     cleanup_main() {
-        [[ -n "$WORK_DIR" && -d "$WORK_DIR" ]] && /bin/rm -rf "$WORK_DIR"
+        (( _MAIN_CLEANUP_DONE )) && return 0
+        _MAIN_CLEANUP_DONE=1
+        cleanup_upload
+        if [[ -n "$WORK_DIR" && -d "$WORK_DIR" ]]; then
+            /bin/chmod -R u+w "$WORK_DIR" 2>/dev/null || true
+            /bin/rm -rf "$WORK_DIR"
+        fi
     }
     trap cleanup_main EXIT
+    trap 'cleanup_main; exit 130' INT
+    trap 'cleanup_main; exit 143' TERM
 
     log_msg "PatchCraft Diagnostic Collector v${SCRIPT_VERSION}"
     log_msg "Host model: $model_id | Output directory: $OUT_DIR"

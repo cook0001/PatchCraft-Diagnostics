@@ -241,8 +241,8 @@ class TestEfiBootPathDiscovery(unittest.TestCase):
 
         self.assertIn('nvram_get_clean "${PATCHER_NVRAM_GUID}:boot-path"', priv_body)
         self.assertIn("seen_efi_devs[$boot_dev]=1", priv_body)
-        self.assertIn('tmp_mp="$mnt_root/boot_${boot_dev}"', priv_body)
-        self.assertIn('temp_mounts+=("$tmp_mp")', priv_body)
+        self.assertIn('tmp_mp="$_PRIV_MNT_ROOT/boot_${boot_dev}"', priv_body)
+        self.assertIn('_PRIV_TEMP_MOUNTS+=("$tmp_mp")', priv_body)
         self.assertIn('capture_efi_tree_from "$tmp_mp" "boot_${boot_dev}"', priv_body)
         self.assertIn('dev_name="${dev_name#boot_}"', collect_efi_body)
 
