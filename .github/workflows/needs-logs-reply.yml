@@ -31,7 +31,8 @@ jobs:
           set -euo pipefail
           MARKER="<!-- patchcraft-needs-logs-instructions -->"
 
-          if gh api --paginate "repos/${REPO_FULL}/issues/${ISSUE_NUMBER}/comments" --jq '.[].body' | grep -Fq "${MARKER}"; then
+          COMMENTS="$(gh api --paginate "repos/${REPO_FULL}/issues/${ISSUE_NUMBER}/comments" --jq '.[].body')"
+          if grep -Fq "${MARKER}" <<< "${COMMENTS}"; then
             echo "Instructions already posted on ${REPO_FULL}#${ISSUE_NUMBER}; skipping."
             exit 0
           fi

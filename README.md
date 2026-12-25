@@ -25,10 +25,10 @@ Useful CLI flags:
 
 - `--redact-identifiers` — also redact hardware serials, MLB, ROM, UUIDs, and `ApECID` for public GitHub issues.
 - `--no-split` — keep everything in a single `.zip` instead of splitting at 24 MB.
-- `--target-volume /Volumes/<Name>` — collect offline panics, logs, and APFS drive info from another mounted macOS volume.
+- `--target /Volumes/<Name>` — collect offline panics, logs, and APFS drive info from another mounted macOS volume.
 - `--no-unified-log` — skip the full 3-hour Unified Log for a smaller, faster archive.
 - `--upload --upload-url https://github.com/owner/repo/issues/123` — encrypt locally (`.pcenc` v1) and upload privately via GitHub Device Flow (forces `--no-split`; requires macOS 11+ LibreSSL in CLI mode; use the macOS app on 10.13–10.15).
-- `--upload-code PCUP-XXXX-YYYY` — upload privately using a maintainer-issued one-time code for Discord or private troubleshooting without a public GitHub issue.
+- `--upload-code PCUP-XXXX-XXXX-XXXX` — upload privately using a maintainer-issued one-time code for Discord or private troubleshooting without a public GitHub issue.
 - `--upload-file /path/to/bundle.zip` — encrypt and upload an existing `.zip` bundle (for example, one captured offline in Recovery Terminal onto a USB drive).
 - `--health-audit` — run a fast, unprivileged local health audit producing a small, PII-free `patchcraft.health_audit.v1` JSON summary (hardware/patcher fingerprint, top normalized `Fault`/`Error` template counts, 7-day `DiagnosticReports` crash/panic headers, and allowlisted sandbox denial counts; zero raw logs).
 - `--health-window 1h|6h|24h|7d` — unified log window for `--health-audit` (default: `24h`).

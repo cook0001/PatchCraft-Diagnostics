@@ -6,6 +6,7 @@ import http.server
 import json
 import os
 import plistlib
+import re
 import shutil
 import socketserver
 import struct
@@ -547,6 +548,22 @@ class PrivateUploadAndCryptoTests(unittest.TestCase):
             any(bits in check_pub.stdout for bits in ("(3072 bit)", "(4096 bit)")),
             msg=f"Expected RSA-3072 or RSA-4096 public key, got:\n{check_pub.stdout[:300]}",
         )
+
+    def test_version_constants_are_synced(self) -> None:
+        build_sh = (REPO_ROOT / "scripts" / "build-app.sh").read_text(encoding="utf-8")
+        collector_sh = COLLECTOR.read_text(encoding="utf-8")
+        config_h = (REPO_ROOT / "src" / "PCDUploadConfig.h").read_text(encoding="utf-8")
+
+        m_build = re.search(r'^VERSION="\$\{VERSION:-([0-9]+\.[0-9]+\.[0-9]+)\}"$', build_sh, re.MULTILINE)
+        m_cli = re.search(r'^SCRIPT_VERSION="([0-9]+\.[0-9]+\.[0-9]+)"$', collector_sh, re.MULTILINE)
+        m_app = re.search(r'kPCDUploadClientVersion\s*=\s*@"([0-9]+\.[0-9]+\.[0-9]+)";', config_h)
+
+        self.assertIsNotNone(m_build, msg="Could not parse default VERSION in scripts/build-app.sh")
+        self.assertIsNotNone(m_cli, msg="Could not parse SCRIPT_VERSION in collector script")
+        self.assertIsNotNone(m_app, msg="Could not parse kPCDUploadClientVersion in src/PCDUploadConfig.h")
+        assert m_build and m_cli and m_app
+        self.assertEqual(m_cli.group(1), m_build.group(1), msg="Collector SCRIPT_VERSION drifted from build-app.sh VERSION")
+        self.assertEqual(m_app.group(1), m_build.group(1), msg="PCDUploadConfig.h kPCDUploadClientVersion drifted from build-app.sh VERSION")
 
     def test_triage_safety_audit_blocks_executables_disguised_macho_and_zip_bombs(self) -> None:
         # 1. Clean bundle passes --check-safety and extracts with 0644 non-executable mode

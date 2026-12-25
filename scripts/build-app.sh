@@ -9,8 +9,8 @@ REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 DIST_DIR="$REPO_DIR/dist"
 BUILD_DIR="$REPO_DIR/build"
 
-VERSION="${VERSION:-1.3.4}"
-BUILD_NUM="${BUILD_NUM:-9}"
+VERSION="${VERSION:-1.3.5}"
+BUILD_NUM="${BUILD_NUM:-10}"
 SIGN_ID="${PATCHCRAFT_SIGN_IDENTITY:-}"
 RELEASE_MODE=0
 DO_NOTARIZE=0
@@ -104,6 +104,12 @@ if [ "$RELEASE_MODE" -eq 1 ]; then
   CLI_PUB_HASH="$(awk '/^-----BEGIN PUBLIC KEY-----$/,/^-----END PUBLIC KEY-----$/' "$REPO_DIR/collector/Collect-PatchCraft-Diagnostics.command" | shasum -a 256 | awk '{print $1}')"
   if [ "$RES_PUB_HASH" != "$CLI_PUB_HASH" ]; then
     echo "Error: Embedded public key in collector/Collect-PatchCraft-Diagnostics.command does not match resources/upload_recipient_pub.pem." >&2
+    exit 1
+  fi
+  CLI_VER="$(awk -F'"' '/^SCRIPT_VERSION="/ {print $2; exit}' "$REPO_DIR/collector/Collect-PatchCraft-Diagnostics.command")"
+  APP_VER="$(awk -F'"' '/kPCDUploadClientVersion = @"/ {print $2; exit}' "$REPO_DIR/src/PCDUploadConfig.h")"
+  if [ "$CLI_VER" != "$VERSION" ] || [ "$APP_VER" != "$VERSION" ]; then
+    echo "Error: Version mismatch (build-app.sh=$VERSION, collector=$CLI_VER, PCDUploadConfig.h=$APP_VER)." >&2
     exit 1
   fi
 fi
